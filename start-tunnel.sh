@@ -22,7 +22,7 @@ if [[ -n "$TUNNEL_NAME" ]]; then
     exit 2
   }
   echo "Starting named Cloudflare Tunnel: $TUNNEL_NAME"
-  exec cloudflared --config "$TUNNEL_CONFIG" tunnel run "$TUNNEL_NAME"
+  exec cloudflared tunnel --config "$TUNNEL_CONFIG" run "$TUNNEL_NAME"
 fi
 
 echo "Starting a temporary Quick Tunnel to 127.0.0.1:8001. Append /mcp to the generated URL."
