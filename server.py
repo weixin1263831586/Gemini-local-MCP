@@ -94,6 +94,35 @@ def _require_accessible(raw: str) -> Path:
         raise PermissionError("Sensitive or generated paths are blocked from MCP access.")
     return target
 
+def _rg_exclusion_globs() -> list[str]:
+    """Return case-insensitive ripgrep globs matching the path access policy."""
+    patterns = [
+        "**/.env*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
+        "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8",
+        "**/*.secret", "**/*.token", "**/id_rsa", "**/id_ed25519",
+        "**/authorized_keys", "**/known_hosts", "**/credentials.json",
+        "**/service-account.json", "**/secrets.json", "**/.netrc",
+        "**/.npmrc", "**/.pypirc", "**/*credential*", "**/*secret*",
+        "**/*token*",
+    ]
+    patterns.extend(f"**/{name}/**" for name in sorted(IGNORE_DIRS | BLOCKED_DIRS))
+    return patterns
+
+
+def _git_sensitive_pathspecs() -> list[str]:
+    """Git pathspec exclusions aligned with _is_sensitive, including mixed-case names."""
+    patterns = [
+        "**/.env*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
+        "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8",
+        "**/*.secret", "**/*.token", "**/id_rsa", "**/id_ed25519",
+        "**/authorized_keys", "**/known_hosts", "**/credentials.json",
+        "**/service-account.json", "**/secrets.json", "**/.netrc",
+        "**/.npmrc", "**/.pypirc", "**/*credential*", "**/*secret*",
+        "**/*token*",
+    ]
+    patterns.extend(f"**/{name}/**" for name in sorted(IGNORE_DIRS | BLOCKED_DIRS))
+    return [f":(exclude,icase){pattern}" for pattern in patterns]
+
 def _require_write_confirmation(token: str) -> None:
     if not CONFIRM_TOKEN: raise PermissionError("Writes are disabled; configure GEMINI_MCP_CONFIRM_TOKEN.")
     if not token or not hmac.compare_digest(token, CONFIRM_TOKEN):
@@ -164,13 +193,8 @@ def search_text(query: str, path: str = ".", glob: str = "*", case_insensitive: 
     limit = max(1, min(int(limit), MAX_SEARCH_MATCHES))
     cmd = ["rg", "--line-number", "--no-heading", "--color", "never", "--no-messages",
         "--no-follow", "--max-columns", "500", "--max-columns-preview", "--glob", glob]
-    excluded = ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
-        "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8", "**/*.secret", "**/*.token",
-        "**/id_rsa", "**/id_ed25519", "**/credentials.json", "**/service-account.json",
-        "**/secrets.json", "**/.netrc", "**/.npmrc", "**/.pypirc",
-        "**/*credential*", "**/*secret*", "**/*_token.*", "**/*-token.*"]
-    excluded += [f"**/{name}/**" for name in sorted(IGNORE_DIRS)]
-    for item in excluded: cmd += ["--glob", f"!{item}"]
+    for item in _rg_exclusion_globs():
+        cmd += ["--iglob", f"!{item}"]
     if case_insensitive: cmd.append("--ignore-case")
     cmd += ["--max-count", "100", "--", query, str(base)]
     try: proc = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=30, check=False)
@@ -192,14 +216,7 @@ def git_diff(staged: bool = False, path: str = "") -> str:
     if staged: cmd.append("--cached")
     cmd.append("--")
     if path: cmd.append(_require_accessible(path).relative_to(WORKSPACE).as_posix())
-    cmd += [":(exclude)**/.env", ":(exclude)**/.env.*",
-        ":(exclude)**/.ssh/**", ":(exclude)**/.aws/**", ":(exclude)**/.gnupg/**",
-        ":(exclude)**/*.pem",
-        ":(exclude)**/*.key", ":(exclude)**/*.p12", ":(exclude)**/*.pfx",
-        ":(exclude)**/*.p8", ":(exclude)**/*.secret", ":(exclude)**/*.token",
-        ":(exclude)**/credentials.json", ":(exclude)**/service-account.json",
-        ":(exclude)**/secrets.json", ":(exclude)**/.netrc", ":(exclude)**/.npmrc", ":(exclude)**/.pypirc",
-        ":(exclude)**/*credential*", ":(exclude)**/*secret*", ":(exclude)**/*_token.*", ":(exclude)**/*.token"]
+    cmd += _git_sensitive_pathspecs()
     return _run_git(cmd, max_output=120000)
 
 @mcp.tool()
