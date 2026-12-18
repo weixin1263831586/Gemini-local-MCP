@@ -145,7 +145,6 @@ class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
             server._parse_allowed_google_emails("not-an-email")
 
     def test_google_oauth_provider_uses_pkce_and_google_redirect_allowlist(self):
-        from unittest.mock import MagicMock
         env = {
             "GEMINI_MCP_PUBLIC_BASE_URL": "https://mcp.example.com",
             "GEMINI_MCP_GOOGLE_CLIENT_ID": "client-id",
