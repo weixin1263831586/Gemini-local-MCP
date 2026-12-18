@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-pkill -f 'python server.py' || true
-pkill -f 'cloudflared tunnel --url http://127.0.0.1:8001' || true
-echo "Stopped local MCP server/tunnel processes (if running)."
+echo "No broad pkill is performed. Stop the MCP server and tunnel with Ctrl+C in their own terminals."
+echo "If using systemd, stop only the dedicated gemini-local-mcp.service unit."

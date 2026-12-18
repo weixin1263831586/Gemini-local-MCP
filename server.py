@@ -1,17 +1,11 @@
 from __future__ import annotations
-
-import asyncio
-import fnmatch
-import json
-import os
-import re
-import shlex
-import subprocess
+import fnmatch, hmac, os, re, shlex, subprocess, tempfile
 from pathlib import Path
 from typing import Any
-
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).with_name(".env"), override=False)
 from fastmcp import FastMCP
-
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 try:
     from kkagent_adapter import register_kkagent_tools
 except ImportError:
@@ -19,18 +13,23 @@ except ImportError:
 
 APP_NAME = "Gemini Local Workspace"
 WORKSPACE = Path(os.environ.get("GEMINI_MCP_WORKSPACE", ".")).expanduser().resolve()
-CONFIRM_TOKEN = os.environ.get("GEMINI_MCP_CONFIRM_TOKEN", "")
-MAX_READ_BYTES = int(os.environ.get("GEMINI_MCP_MAX_READ_BYTES", "300000"))
-MAX_WRITE_BYTES = int(os.environ.get("GEMINI_MCP_MAX_WRITE_BYTES", "200000"))
-MAX_SEARCH_MATCHES = int(os.environ.get("GEMINI_MCP_MAX_SEARCH_MATCHES", "200"))
-BLOCKED_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519",
-                 "credentials.json", "service-account.json", "secrets.json"}
-BLOCKED_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
-IGNORE_DIRS = {
-    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
-    ".mypy_cache", ".ruff_cache", "dist", "build", ".next",
-}
-# Deliberately fixed command catalog: no arbitrary shell / shell=True.
+AUTH_TOKEN = os.environ.get("GEMINI_MCP_AUTH_TOKEN", "").strip()
+CONFIRM_TOKEN = os.environ.get("GEMINI_MCP_CONFIRM_TOKEN", "").strip()
+PORT = int(os.environ.get("PORT", "8001"))
+
+def _positive_int(name: str, default: int, maximum: int) -> int:
+    try: value = int(os.environ.get(name, str(default)))
+    except ValueError as exc: raise RuntimeError(f"{name} must be an integer.") from exc
+    if not 1 <= value <= maximum: raise RuntimeError(f"{name} must be between 1 and {maximum}.")
+    return value
+
+MAX_READ_BYTES = _positive_int("GEMINI_MCP_MAX_READ_BYTES", 300000, 10000000)
+MAX_WRITE_BYTES = _positive_int("GEMINI_MCP_MAX_WRITE_BYTES", 200000, 2000000)
+MAX_SEARCH_MATCHES = _positive_int("GEMINI_MCP_MAX_SEARCH_MATCHES", 200, 2000)
+IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "dist", "build", ".next"}
+BLOCKED_DIRS = {".ssh", ".aws", ".gnupg"}
+BLOCKED_NAMES = {".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "authorized_keys", "known_hosts", "credentials.json", "service-account.json", "secrets.json"}
+BLOCKED_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".p8", ".secret", ".token"}
 CHECKS: dict[str, list[str]] = {
     "git_status": ["git", "status", "--short", "--branch"],
     "git_diff": ["git", "diff", "--no-ext-diff", "--"],
@@ -43,224 +42,213 @@ CHECKS: dict[str, list[str]] = {
     "cargo_fmt_check": ["cargo", "fmt", "--all", "--", "--check"],
     "npm_test": ["npm", "test", "--", "--runInBand"],
 }
+if len(AUTH_TOKEN) < 32:
+    raise RuntimeError("GEMINI_MCP_AUTH_TOKEN is required (32+ chars); generate with openssl rand -hex 32.")
+if CONFIRM_TOKEN and hmac.compare_digest(CONFIRM_TOKEN, AUTH_TOKEN):
+    raise RuntimeError("HTTP auth and write-confirmation tokens must be different.")
+if not WORKSPACE.is_dir(): raise RuntimeError(f"GEMINI_MCP_WORKSPACE is not a directory: {WORKSPACE}")
+if not 1 <= PORT <= 65535: raise RuntimeError("PORT must be between 1 and 65535.")
 
-mcp = FastMCP(
-    APP_NAME,
-    instructions=(
-        "You are connected to one explicitly configured local Git workspace. "
-        "Use list_files/read_file/search_text/git_status/git_diff to inspect it. "
-        "Never claim a change or test succeeded unless the corresponding tool confirms it. "
-        "Writes require the user-provided confirmation token. Shell execution is not exposed; "
-        "run_check only accepts the fixed named command catalog."
-    ),
+auth = StaticTokenVerifier(
+    tokens={AUTH_TOKEN: {"client_id": "gemini-local-workspace", "scopes": ["workspace:access"]}},
+    required_scopes=["workspace:access"],
 )
-
+mcp = FastMCP(APP_NAME, auth=auth, instructions=(
+    "One local Git workspace only. HTTP bearer authentication is mandatory. "
+    "Inspect with read-only tools first. Writes require a separate confirmation token. "
+    "No arbitrary shell tool is exposed; run_check accepts only named checks."
+))
 
 def _inside_workspace(raw: str) -> Path:
-    candidate = (WORKSPACE / raw).resolve()
-    try:
-        candidate.relative_to(WORKSPACE)
-    except ValueError:
-        raise ValueError("Path escapes the configured workspace.")
-    if candidate == WORKSPACE:
-        return candidate
-    return candidate
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise ValueError("Path must be a non-empty workspace-relative path.")
+    supplied = Path(raw)
+    if supplied.is_absolute(): raise ValueError("Absolute paths are not accepted.")
+    current = WORKSPACE
+    for part in supplied.parts:
+        if part in ("", "."): continue
+        if part == "..": raise ValueError("Path traversal is not allowed.")
+        current = current / part
+        if current.is_symlink(): raise PermissionError("Symlink paths are not accessible through MCP.")
+    resolved = current.resolve(strict=False)
+    try: resolved.relative_to(WORKSPACE)
+    except ValueError as exc: raise ValueError("Path escapes the configured workspace.") from exc
+    return resolved
 
+def _is_sensitive(relative: Path) -> bool:
+    for part in relative.parts:
+        lower = part.lower()
+        if lower in IGNORE_DIRS or lower in BLOCKED_DIRS or lower in BLOCKED_NAMES or lower.startswith(".env"):
+            return True
+        if Path(lower).suffix in BLOCKED_SUFFIXES: return True
+    return False
+
+def _require_accessible(raw: str) -> Path:
+    target = _inside_workspace(raw)
+    if _is_sensitive(target.relative_to(WORKSPACE)):
+        raise PermissionError("Sensitive or generated paths are blocked from MCP access.")
+    return target
 
 def _require_write_confirmation(token: str) -> None:
-    if not CONFIRM_TOKEN:
-        raise PermissionError(
-            "Writes are disabled. Set GEMINI_MCP_CONFIRM_TOKEN in .env and restart."
-        )
-    if not token or token != CONFIRM_TOKEN:
-        raise PermissionError(
-            "Write denied. Ask the user to provide the current local confirmation token."
-        )
+    if not CONFIRM_TOKEN: raise PermissionError("Writes are disabled; configure GEMINI_MCP_CONFIRM_TOKEN.")
+    if not token or not hmac.compare_digest(token, CONFIRM_TOKEN):
+        raise PermissionError("Write denied: confirmation token is missing or invalid.")
 
-
-def _skip(path: Path) -> bool:
-    return any(part in IGNORE_DIRS for part in path.parts) or any(
-        part in BLOCKED_NAMES or Path(part).suffix.lower() in BLOCKED_SUFFIXES
-        for part in path.parts
-    )
-
+def _run_git(args: list[str], max_output: int = 80000) -> str:
+    if not (WORKSPACE / ".git").exists(): raise RuntimeError("Configured workspace is not a Git repository.")
+    proc = subprocess.run(["git", *args], cwd=WORKSPACE, capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode: raise RuntimeError((proc.stderr or proc.stdout or "git failed").strip()[:4000])
+    return proc.stdout if len(proc.stdout) <= max_output else proc.stdout[:max_output] + "\n...[truncated]"
 
 @mcp.tool()
 def workspace_info() -> dict[str, Any]:
-    """Return the configured workspace root and enabled capabilities. Read-only."""
-    return {
-        "workspace": str(WORKSPACE),
-        "exists": WORKSPACE.is_dir(),
-        "git_repository": (WORKSPACE / ".git").exists(),
-        "write_enabled": bool(CONFIRM_TOKEN),
-        "max_read_bytes": MAX_READ_BYTES,
-        "max_write_bytes": MAX_WRITE_BYTES,
-        "checks": sorted(CHECKS),
-    }
-
+    """Return configured workspace and enabled capabilities."""
+    return {"workspace": str(WORKSPACE), "exists": WORKSPACE.is_dir(),
+        "git_repository": (WORKSPACE / ".git").exists(), "write_enabled": bool(CONFIRM_TOKEN),
+        "http_auth_enabled": True, "max_read_bytes": MAX_READ_BYTES, "max_write_bytes": MAX_WRITE_BYTES,
+        "checks": sorted(CHECKS), "kkagent_enabled": os.environ.get("KKAGENT_ENABLED", "false").lower() == "true"}
 
 @mcp.tool()
 def list_files(path: str = ".", pattern: str = "*", limit: int = 300) -> dict[str, Any]:
-    """List files under the workspace. Paths cannot escape the configured root."""
-    base = _inside_workspace(path)
-    if not base.exists() or not base.is_dir():
-        raise ValueError("Directory does not exist.")
-    limit = max(1, min(limit, 1000))
-    items: list[str] = []
-    truncated = False
-    for current, dirs, names in os.walk(base):
+    """List non-sensitive files below a workspace-relative directory."""
+    base = _require_accessible(path)
+    if not base.is_dir(): raise ValueError("Directory does not exist.")
+    if not isinstance(pattern, str) or len(pattern) > 200 or "/" in pattern or "\\" in pattern:
+        raise ValueError("pattern must be a filename glob of at most 200 characters.")
+    limit = max(1, min(int(limit), 1000)); items = []; truncated = False
+    for current, dirs, names in os.walk(base, followlinks=False):
         current_path = Path(current)
-        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS and not d.startswith(".tox"))
+        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS and not d.startswith(".tox")
+            and not (current_path / d).is_symlink()
+            and not _is_sensitive((current_path / d).relative_to(WORKSPACE)))
         for name in sorted(names):
             p = current_path / name
-            if _skip(p.relative_to(WORKSPACE)):
-                continue
-            rel = p.relative_to(WORKSPACE).as_posix()
+            if p.is_symlink() or not p.is_file(): continue
+            relpath = p.relative_to(WORKSPACE)
+            if _is_sensitive(relpath): continue
+            rel = relpath.as_posix()
             if fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel, pattern):
                 items.append(rel)
-                if len(items) >= limit:
-                    truncated = True
-                    break
-        if truncated:
-            break
+                if len(items) >= limit: truncated = True; break
+        if truncated: break
     return {"files": items, "count": len(items), "truncated": truncated}
-
 
 @mcp.tool()
 def read_file(path: str, start_line: int = 1, end_line: int = 400) -> dict[str, Any]:
-    """Read a UTF-8 text file with line bounds. Binary and oversized files are rejected."""
-    target = _inside_workspace(path)
-    if _skip(target.relative_to(WORKSPACE)):
-        raise PermissionError("Sensitive paths are blocked from MCP access.")
-    if not target.is_file():
-        raise ValueError("File does not exist.")
+    """Read a bounded UTF-8 text file; sensitive, symlink and binary files are rejected."""
+    target = _require_accessible(path)
+    if not target.is_file(): raise ValueError("File does not exist.")
     size = target.stat().st_size
-    if size > MAX_READ_BYTES:
-        raise ValueError(f"File is {size} bytes; limit is {MAX_READ_BYTES}. Narrow or split it.")
+    if size > MAX_READ_BYTES: raise ValueError(f"File is {size} bytes; limit is {MAX_READ_BYTES}.")
     data = target.read_bytes()
-    if b"\x00" in data:
-        raise ValueError("Binary file is not supported.")
-    text = data.decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    start = max(1, start_line)
-    end = max(start, min(end_line, start + 999, len(lines)))
-    return {
-        "path": target.relative_to(WORKSPACE).as_posix(),
-        "total_lines": len(lines),
-        "start_line": start,
-        "end_line": end,
-        "content": "\n".join(f"{i}: {lines[i-1]}" for i in range(start, end + 1)),
-    }
-
+    if b"\x00" in data: raise ValueError("Binary file is not supported.")
+    try: lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc: raise ValueError("File is not valid UTF-8 text.") from exc
+    start = max(1, int(start_line)); end = max(start, min(int(end_line), start + 999, len(lines)))
+    return {"path": target.relative_to(WORKSPACE).as_posix(), "total_lines": len(lines),
+        "start_line": start, "end_line": end,
+        "content": "\n".join(f"{i}: {lines[i-1]}" for i in range(start, end+1))}
 
 @mcp.tool()
-def search_text(query: str, path: str = ".", glob: str = "*", case_insensitive: bool = False,
-                limit: int = 100) -> dict[str, Any]:
-    """Search text using ripgrep. Searches only inside the configured workspace."""
-    if not query or len(query) > 500:
-        raise ValueError("query must contain 1-500 characters.")
-    base = _inside_workspace(path)
-    if not base.exists():
-        raise ValueError("Search path does not exist.")
-    limit = max(1, min(limit, MAX_SEARCH_MATCHES))
-    cmd = ["rg", "--line-number", "--no-heading", "--color", "never", "--glob", glob]
-    for blocked in [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx",
-                    "id_rsa", "id_ed25519", "credentials.json", "service-account.json",
-                    "secrets.json"]:
-        cmd += ["--glob", f"!{blocked}"]
-    if case_insensitive:
-        cmd.append("--ignore-case")
+def search_text(query: str, path: str = ".", glob: str = "*", case_insensitive: bool = False, limit: int = 100) -> dict[str, Any]:
+    """Search with ripgrep while excluding secrets, symlinks and generated trees."""
+    if not isinstance(query, str) or not query or len(query) > 500: raise ValueError("query must contain 1-500 characters.")
+    if not isinstance(glob, str) or len(glob) > 200: raise ValueError("glob is too long.")
+    base = _require_accessible(path)
+    if not base.exists(): raise ValueError("Search path does not exist.")
+    limit = max(1, min(int(limit), MAX_SEARCH_MATCHES))
+    cmd = ["rg", "--line-number", "--no-heading", "--color", "never", "--no-messages",
+        "--no-follow", "--max-columns", "500", "--max-columns-preview", "--glob", glob]
+    excluded = ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
+        "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8", "**/*.secret", "**/*.token",
+        "**/id_rsa", "**/id_ed25519", "**/credentials.json", "**/service-account.json",
+        "**/secrets.json", "**/.netrc", "**/.npmrc", "**/.pypirc"]
+    excluded += [f"**/{name}/**" for name in sorted(IGNORE_DIRS)]
+    for item in excluded: cmd += ["--glob", f"!{item}"]
+    if case_insensitive: cmd.append("--ignore-case")
     cmd += ["--max-count", "100", "--", query, str(base)]
-    result = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=30)
-    if result.returncode not in (0, 1):
-        raise RuntimeError((result.stderr or "rg failed").strip())
-    lines = result.stdout.splitlines()
-    return {"matches": lines[:limit], "count": min(len(lines), limit),
-            "truncated": len(lines) > limit}
-
+    try: proc = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=30, check=False)
+    except FileNotFoundError as exc: raise RuntimeError("ripgrep (rg) is required for search_text.") from exc
+    except subprocess.TimeoutExpired as exc: raise TimeoutError("Search exceeded 30 seconds.") from exc
+    if proc.returncode not in (0, 1): raise RuntimeError((proc.stderr or "rg failed").strip()[:4000])
+    lines = proc.stdout.splitlines()
+    return {"matches": lines[:limit], "count": min(len(lines), limit), "truncated": len(lines) > limit}
 
 @mcp.tool()
 def git_status() -> str:
-    """Return git status for the configured workspace. Read-only."""
+    """Return Git status. Read-only."""
     return _run_git(["status", "--short", "--branch"])
-
 
 @mcp.tool()
 def git_diff(staged: bool = False, path: str = "") -> str:
-    """Return a bounded diff. Read-only; does not include untracked files."""
-    cmd = ["git", "diff", "--no-ext-diff", "--no-renames"]
-    if staged:
-        cmd.append("--cached")
-    cmd += ["--", ":(exclude)**/.env", ":(exclude)**/.env.*",
-            ":(exclude)**/*.pem", ":(exclude)**/*.key", ":(exclude)**/*.p12",
-            ":(exclude)**/*.pfx", ":(exclude)**/credentials.json",
-            ":(exclude)**/service-account.json", ":(exclude)**/secrets.json"]
-    if path:
-        target = _inside_workspace(path)
-        cmd.append(target.relative_to(WORKSPACE).as_posix())
-    return _run_git(cmd, max_output=120_000)
-
-
-def _run_git(args: list[str], max_output: int = 80_000) -> str:
-    p = subprocess.run(["git", *args], cwd=WORKSPACE, capture_output=True, text=True, timeout=30)
-    if p.returncode:
-        raise RuntimeError((p.stderr or p.stdout).strip())
-    output = p.stdout
-    if len(output) > max_output:
-        output = output[:max_output] + "\n...[truncated]"
-    return output
-
+    """Return bounded diff, excluding sensitive file patterns."""
+    cmd = ["diff", "--no-ext-diff", "--no-renames"]
+    if staged: cmd.append("--cached")
+    cmd.append("--")
+    if path: cmd.append(_require_accessible(path).relative_to(WORKSPACE).as_posix())
+    cmd += [":(exclude)**/.env", ":(exclude)**/.env.*", ":(exclude)**/*.pem",
+        ":(exclude)**/*.key", ":(exclude)**/*.p12", ":(exclude)**/*.pfx",
+        ":(exclude)**/*.p8", ":(exclude)**/*.secret", ":(exclude)**/*.token",
+        ":(exclude)**/credentials.json", ":(exclude)**/service-account.json",
+        ":(exclude)**/secrets.json", ":(exclude)**/.netrc", ":(exclude)**/.npmrc", ":(exclude)**/.pypirc"]
+    return _run_git(cmd, max_output=120000)
 
 @mcp.tool()
 def write_file(path: str, content: str, confirmation_token: str) -> dict[str, Any]:
-    """Create/replace one UTF-8 file inside the workspace. Requires local confirmation token."""
+    """Atomically create/replace one UTF-8 file; requires separate local confirmation."""
     _require_write_confirmation(confirmation_token)
-    target = _inside_workspace(path)
-    if target.is_dir():
-        raise ValueError("Target is a directory.")
+    target = _require_accessible(path)
+    if target == WORKSPACE or target.is_dir(): raise ValueError("Target must be a file path inside the workspace.")
+    if not isinstance(content, str): raise ValueError("content must be text.")
     encoded = content.encode("utf-8")
-    if len(encoded) > MAX_WRITE_BYTES:
-        raise ValueError(f"Content exceeds {MAX_WRITE_BYTES} bytes.")
-    if target.exists() and target.is_symlink():
-        raise ValueError("Symlink targets are not writable.")
+    if len(encoded) > MAX_WRITE_BYTES: raise ValueError(f"Content exceeds {MAX_WRITE_BYTES} bytes.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(encoded)
-    return {"written": True, "path": target.relative_to(WORKSPACE).as_posix(),
-            "bytes": len(encoded)}
+    target = _require_accessible(path)
+    if target.exists() and (target.is_symlink() or not target.is_file()):
+        raise ValueError("Target must be a regular file.")
+    fd, temporary = tempfile.mkstemp(prefix=".gemini-mcp-", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded); handle.flush(); os.fsync(handle.fileno())
+        target = _require_accessible(path)
+        os.replace(temporary, target)
+    finally:
+        try: os.unlink(temporary)
+        except FileNotFoundError: pass
+    return {"written": True, "path": target.relative_to(WORKSPACE).as_posix(), "bytes": len(encoded)}
 
+_PYTEST_SELECTOR = re.compile(r"^[A-Za-z0-9_./:-]+$")
+def _validate_pytest_selectors(extra_args: list[str]) -> list[str]:
+    if len(extra_args) > 20: raise ValueError("At most 20 pytest selectors are allowed.")
+    result = []
+    for arg in extra_args:
+        if not isinstance(arg, str) or not arg or len(arg) > 200 or arg.startswith("-") or not _PYTEST_SELECTOR.fullmatch(arg):
+            raise ValueError("Only relative pytest file/node selectors are accepted; flags are blocked.")
+        file_part = arg.split("::", 1)[0]
+        if file_part in ("", ".") or Path(file_part).is_absolute() or ".." in Path(file_part).parts:
+            raise ValueError("Pytest selectors must remain inside the workspace.")
+        _inside_workspace(file_part); result.append(arg)
+    return result
 
 @mcp.tool()
 def run_check(check_name: str, extra_args: list[str] | None = None) -> dict[str, Any]:
-    """Run one named, pre-approved check. No shell is used; arbitrary commands are rejected."""
-    if check_name not in CHECKS:
-        raise ValueError(f"Unknown check. Allowed checks: {', '.join(sorted(CHECKS))}")
-    extra_args = extra_args or []
-    if len(extra_args) > 20 or any(
-        not isinstance(a, str) or len(a) > 200 or a.startswith("-") and a in {"-c", "--exec"}
-        for a in extra_args
-    ):
-        raise ValueError("Invalid extra arguments.")
-    # pytest can be narrowed to a path/node id; no shell interpretation.
-    if check_name not in {"pytest", "pytest_collect"} and extra_args:
-        raise ValueError("Extra arguments are only supported for pytest checks.")
-    cmd = CHECKS[check_name] + extra_args
-    proc = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=1800)
-    stdout = proc.stdout[-60_000:]
-    stderr = proc.stderr[-30_000:]
+    """Run one fixed check. Pytest accepts only relative file/node selectors, never flags."""
+    if check_name not in CHECKS: raise ValueError(f"Unknown check. Allowed: {', '.join(sorted(CHECKS))}")
+    args = extra_args or []
+    if not isinstance(args, list): raise ValueError("extra_args must be a list.")
+    if check_name in {"pytest", "pytest_collect"}: args = _validate_pytest_selectors(args)
+    elif args: raise ValueError("Extra arguments are supported only as pytest selectors.")
+    cmd = CHECKS[check_name] + args
+    try: proc = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=1800, check=False)
+    except subprocess.TimeoutExpired as exc: raise TimeoutError(f"{check_name} exceeded 30 minutes.") from exc
+    except FileNotFoundError as exc: raise RuntimeError(f"Required executable is missing: {cmd[0]}") from exc
     return {"check": check_name, "command": shlex.join(cmd), "exit_code": proc.returncode,
-            "passed": proc.returncode == 0, "stdout": stdout, "stderr": stderr}
+        "passed": proc.returncode == 0, "stdout": proc.stdout[-60000:], "stderr": proc.stderr[-30000:]}
 
-
-# Optional bridge to the user's existing local kkagent MCP HTTP service.
-# The adapter is enabled only when KKAGENT_MCP_URL and KKAGENT_MCP_HTTP_TOKEN are set.
-if register_kkagent_tools is not None:
-    register_kkagent_tools(mcp)
-
-
+if register_kkagent_tools is not None and os.environ.get("KKAGENT_ENABLED", "false").lower() == "true":
+    if not os.environ.get("KKAGENT_MCP_URL", "").strip() or not os.environ.get("KKAGENT_MCP_HTTP_TOKEN", "").strip():
+        raise RuntimeError("KKAGENT_ENABLED=true requires KKAGENT_MCP_URL and KKAGENT_MCP_HTTP_TOKEN.")
+    register_kkagent_tools(mcp, workspace=WORKSPACE)
 
 if __name__ == "__main__":
-    if not WORKSPACE.is_dir():
-        raise SystemExit(f"GEMINI_MCP_WORKSPACE is not a directory: {WORKSPACE}")
-    # Bind loopback only. cloudflared is the only intended public ingress.
-    mcp.run(transport="http", host="127.0.0.1", port=int(os.environ.get("PORT", "8000")),
-            path="/mcp")
+    mcp.run(transport="http", host="127.0.0.1", port=PORT, path="/mcp")

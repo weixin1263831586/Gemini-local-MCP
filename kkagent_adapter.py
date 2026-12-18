@@ -1,71 +1,52 @@
 from __future__ import annotations
-
 import os
+from pathlib import Path
 from typing import Any
-
 from fastmcp import FastMCP
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
-
 URL = os.environ.get("KKAGENT_MCP_URL", "").strip()
 TOKEN = os.environ.get("KKAGENT_MCP_HTTP_TOKEN", "").strip()
 
-
 async def _call(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    if not URL or not TOKEN:
-        raise RuntimeError(
-            "kkagent bridge is disabled. Set KKAGENT_MCP_URL and KKAGENT_MCP_HTTP_TOKEN."
-        )
-    headers = {"Authorization": f"Bearer {TOKEN}"}
-    async with streamablehttp_client(URL, headers=headers) as (read_stream, write_stream, _):
+    if not URL or not TOKEN: raise RuntimeError("kkagent bridge is disabled or missing its bearer token.")
+    async with streamablehttp_client(URL, headers={"Authorization": f"Bearer {TOKEN}"}) as (read_stream, write_stream, _):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             result = await session.call_tool(name, arguments=arguments or {})
-            blocks = []
-            for item in (result.content or []):
-                if hasattr(item, "text"):
-                    blocks.append(item.text)
-                else:
-                    blocks.append(str(item))
-            return {
-                "tool": name,
-                "is_error": bool(result.isError),
-                "content": blocks,
-                "structured_content": getattr(result, "structuredContent", None),
-            }
+            blocks = [item.text if hasattr(item, "text") else str(item) for item in (result.content or [])]
+            return {"tool": name, "is_error": bool(result.isError), "content": blocks,
+                "structured_content": getattr(result, "structuredContent", None)}
 
-
-def register_kkagent_tools(server: FastMCP) -> None:
+def register_kkagent_tools(server: FastMCP, workspace: Path) -> None:
+    fixed = str(workspace.resolve())
     @server.tool()
-    async def kkagent_delegate(workspace: str, prompt: str) -> dict[str, Any]:
-        """Delegate a long-running coding task to the local kkagent worker. This uses kkagent's configured model."""
-        return await _call("delegate", {"workspace": workspace, "prompt": prompt})
-
+    async def kkagent_delegate(prompt: str) -> dict[str, Any]:
+        """Delegate a task to kkagent for the configured workspace only."""
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20000: raise ValueError("prompt must contain 1-20000 characters.")
+        return await _call("delegate", {"workspace": fixed, "prompt": prompt})
     @server.tool()
     async def kkagent_get_progress(task_id: str, wait_ms: int = 0) -> dict[str, Any]:
-        """Read progress for an existing kkagent task. Use the same task_id returned by delegate."""
-        if wait_ms < 0 or wait_ms > 1_800_000:
-            raise ValueError("wait_ms must be between 0 and 1800000.")
+        """Read progress for an existing kkagent task."""
+        if not task_id or len(task_id) > 200 or not 0 <= wait_ms <= 60000: raise ValueError("Invalid task_id or wait_ms.")
         return await _call("get_progress", {"task_id": task_id, "wait_ms": wait_ms})
-
     @server.tool()
     async def kkagent_get_result(task_id: str) -> dict[str, Any]:
-        """Fetch the final report and review snapshot for an existing kkagent task."""
+        """Fetch the final report for an existing task."""
+        if not task_id or len(task_id) > 200: raise ValueError("Invalid task_id.")
         return await _call("get_result", {"task_id": task_id})
-
     @server.tool()
     async def kkagent_continue_task(task_id: str, instruction: str) -> dict[str, Any]:
-        """Continue or correct an existing kkagent task; do not create a duplicate task."""
+        """Continue an existing task without creating a duplicate."""
+        if not task_id or len(task_id) > 200 or not instruction or len(instruction) > 20000: raise ValueError("Invalid task_id or instruction.")
         return await _call("continue_task", {"task_id": task_id, "instruction": instruction})
-
     @server.tool()
     async def kkagent_cancel(task_id: str) -> dict[str, Any]:
-        """Cancel an existing kkagent task."""
+        """Cancel an existing task."""
+        if not task_id or len(task_id) > 200: raise ValueError("Invalid task_id.")
         return await _call("cancel", {"task_id": task_id})
-
     @server.tool()
-    async def kkagent_list_tasks(workspace: str, limit: int = 10) -> dict[str, Any]:
-        """List recent kkagent tasks for one workspace."""
-        if limit < 1 or limit > 50:
-            raise ValueError("limit must be between 1 and 50.")
-        return await _call("list_tasks", {"workspace": workspace, "limit": limit})
+    async def kkagent_list_tasks(limit: int = 10) -> dict[str, Any]:
+        """List recent tasks for the configured workspace only."""
+        if not 1 <= limit <= 50: raise ValueError("limit must be between 1 and 50.")
+        return await _call("list_tasks", {"workspace": fixed, "limit": limit})
