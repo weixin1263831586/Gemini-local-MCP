@@ -79,6 +79,8 @@ class WorkspaceSecurityTests(unittest.TestCase):
                 self.assertTrue(result["written"])
                 self.assertEqual((root / "nested" / "new.txt").read_text(encoding="utf-8"), "hello\\nworld")
                 self.assertIn("1: hello", server.read_file("nested/new.txt")["content"])
+                beyond = server.read_file("nested/new.txt", start_line=50, end_line=60)
+                self.assertEqual(beyond["content"], "")
 
     def test_read_and_write_reject_final_symlinks(self):
         with tempfile.TemporaryDirectory() as d:
