@@ -4,8 +4,9 @@ Local-first MCP gateway for one configured Git workspace.
 
 ## Security model
 
-- Every MCP request requires Authorization: Bearer GEMINI_MCP_AUTH_TOKEN.
-- write_file additionally requires a separate GEMINI_MCP_CONFIRM_TOKEN. Leave it empty to disable writes.
+- HTTP authentication is mandatory. `GEMINI_MCP_AUTH_MODE=static` uses `Authorization: Bearer GEMINI_MCP_AUTH_TOKEN`; `google_oauth` uses OAuth 2.1 authorization-code + PKCE through Google's identity provider.
+- Google OAuth mode restricts access to verified addresses in `GEMINI_MCP_ALLOWED_GOOGLE_EMAILS` and uses FastMCP's DCR-capable OAuth proxy.
+- `write_file` always requires a separate `GEMINI_MCP_CONFIRM_TOKEN`; leave it empty to disable writes.
 - The server binds only to 127.0.0.1. Do not expose port 8001 directly.
 - Workspace paths are relative only; traversal and symlink components are rejected.
 - Sensitive files and directories are excluded from listing, reading, searching and diffs.
@@ -17,7 +18,7 @@ This is a single-user development gateway, not a multi-tenant isolation boundary
 ## Requirements
 
 Python 3.10+, Git, ripgrep (for search_text), and cloudflared (for a temporary HTTPS tunnel).
-FastMCP is pinned to 2.14.7; its StaticTokenVerifier import path was checked against that release.
+FastMCP is pinned to 2.14.7. Both the static verifier and Google OAuth proxy APIs are available in that release.
 
 ## Install and configure
 
@@ -25,7 +26,7 @@ FastMCP is pinned to 2.14.7; its StaticTokenVerifier import path was checked aga
     cd Gemini-local-MCP
     cp .env.example .env
 
-Set GEMINI_MCP_WORKSPACE to the absolute path of the one repository. Generate two independent tokens:
+Set `GEMINI_MCP_WORKSPACE` to the absolute path of the one repository. In the default `static` mode, generate two independent tokens:
 
     openssl rand -hex 32
     openssl rand -hex 24
@@ -37,7 +38,7 @@ Put the first in GEMINI_MCP_AUTH_TOKEN. The second is optional and goes in GEMIN
     chmod +x start.sh start-tunnel.sh stop.sh
     ./start.sh
 
-The MCP endpoint listens on http://127.0.0.1:8001/mcp. Port 8000 is not used by the default configuration.
+The MCP endpoint listens on `http://127.0.0.1:8001/mcp`. Port 8000 is not used by the default configuration.
 
 In a second terminal:
 
@@ -45,13 +46,28 @@ In a second terminal:
 
 Use the generated HTTPS hostname with /mcp appended. Quick Tunnel URLs change after restart.
 
-## Client authentication
+## Gemini Apps OAuth setup
 
-Cloudflare Quick Tunnel provides HTTPS transport, not user authentication. Configure the MCP client to send Authorization: Bearer with GEMINI_MCP_AUTH_TOKEN. If the client cannot send a bearer token, put an identity-aware access proxy with a restrictive policy in front of the tunnel. Do not disable server authentication to work around client incompatibility.
+For Gemini Apps Developer Mode, prefer `google_oauth` mode instead of trying to pass the static MCP bearer token as a Gemini OAuth credential.
 
-Gemini Apps Developer Mode availability and authentication support depend on Google's current client/account implementation. Confirm that the client can send the required credential before exposing the endpoint.
+1. Create a Google Cloud OAuth client of type **Web application**.
+2. Set the authorized redirect URI to `https://<stable-public-host>/auth/callback`.
+3. Set `GEMINI_MCP_AUTH_MODE=google_oauth` and configure:
+   - `GEMINI_MCP_PUBLIC_BASE_URL`: stable HTTPS origin only (no path).
+   - `GEMINI_MCP_GOOGLE_CLIENT_ID` and `GEMINI_MCP_GOOGLE_CLIENT_SECRET`: credentials from that Google OAuth client.
+   - `GEMINI_MCP_ALLOWED_GOOGLE_EMAILS`: comma-separated allowlist of verified Google account email addresses.
+   - `GEMINI_MCP_JWT_SIGNING_KEY`: stable random secret from `openssl rand -hex 32`. Keep it unchanged across restarts so OAuth state and sessions remain valid.
+4. Keep `GEMINI_MCP_CONFIRM_TOKEN` separate. OAuth login does not authorize writes by itself.
+5. Restart the MCP server, expose it through a **named Cloudflare Tunnel with a stable hostname**, and connect `https://<stable-public-host>/mcp` in Gemini. The FastMCP OAuth proxy supports Dynamic Client Registration; choose that authentication mode when prompted.
 
-Google guide: https://developers.google.com/connected-apps/mcp/dev-mode/usage
+Do not use a Quick Tunnel hostname for a production OAuth callback: its hostname changes after restart and must exactly match the Google Cloud authorized redirect URI. Cloudflare Tunnel provides HTTPS transport, not user authentication.
+
+Google currently lists Gemini custom apps as requiring a personal Google Account, age 18+, US availability, English, and History enabled. Check account eligibility in Gemini before spending time on OAuth setup.
+
+Google guides:
+- https://developers.google.com/connected-apps/mcp/dev-mode/usage
+- https://developers.google.com/connected-apps/mcp/oauth
+- https://support.google.com/gemini/answer/17209137
 
 ## Tools
 
