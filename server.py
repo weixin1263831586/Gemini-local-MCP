@@ -201,6 +201,7 @@ def read_file(path: str, start_line: int = 1, end_line: int = 400) -> dict[str, 
     parent_fd, name = _open_parent_directory(path)
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
         fd = os.open(name, flags, dir_fd=parent_fd)
         try:
             metadata = os.fstat(fd)
@@ -226,7 +227,8 @@ def read_file(path: str, start_line: int = 1, end_line: int = 400) -> dict[str, 
     except UnicodeDecodeError as exc:
         raise ValueError("File is not valid UTF-8 text.") from exc
     start = max(1, int(start_line))
-    end = max(start, min(int(end_line), start + 999, len(lines)))
+    requested_end = max(start, int(end_line))
+    end = min(requested_end, start + 999, len(lines))
     return {"path": Path(path).as_posix(), "total_lines": len(lines),
         "start_line": start, "end_line": end,
         "content": "\n".join(f"{i}: {lines[i-1]}" for i in range(start, end+1))}
