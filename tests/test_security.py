@@ -30,6 +30,42 @@ class WorkspaceSecurityTests(unittest.TestCase):
     def test_sensitive_paths_blocked(self):
         for name in (".env", ".env.production", "id_rsa", "private.pem", ".aws/credentials", "prod_credentials.json", "client-secret.yaml"):
             with self.subTest(name=name): self.assertTrue(server._is_sensitive(Path(name)))
+
+    def test_search_and_diff_exclusions_cover_token_variants_case_insensitively(self):
+        rg_globs = server._rg_exclusion_globs()
+        git_specs = server._git_sensitive_pathspecs()
+        for pattern in ("**/*credential*", "**/*secret*", "**/*token*"):
+            self.assertIn(pattern, rg_globs)
+            self.assertIn(f":(exclude,icase){pattern}", git_specs)
+        self.assertTrue(any("**/.env*" in item for item in rg_globs))
+        self.assertTrue(any(":(exclude,icase)**/.env*" == item for item in git_specs))
+
+    def test_git_diff_does_not_return_sensitive_filename_variants(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            files = {
+                "safe.txt": "safe-before",
+                "token.txt": "token-before",
+                "API_TOKEN.json": "upper-token-before",
+                "prod_credentials.json": "credential-before",
+                "client-secret.yaml": "secret-before",
+            }
+            for name, value in files.items():
+                (root / name).write_text(value, encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Security Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "baseline"], cwd=root, check=True)
+            for name in files:
+                (root / name).write_text("changed-" + name, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            with patch.object(server, "WORKSPACE", root):
+                output = server.git_diff(staged=True)
+            self.assertIn("safe.txt", output)
+            for marker in ("token.txt", "API_TOKEN.json", "prod_credentials.json", "client-secret.yaml"):
+                self.assertNotIn(marker, output)
     def test_write_requires_separate_confirmation(self):
         with patch.object(server, "CONFIRM_TOKEN", "write-secret"):
             with self.assertRaises(PermissionError): server._require_write_confirmation("wrong")
