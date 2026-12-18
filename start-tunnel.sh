@@ -1,31 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-command -v cloudflared >/dev/null || { echo "cloudflared is required."; exit 2; }
 
-# Read only the two non-secret tunnel settings with python-dotenv; never source .env.
-TUNNEL_NAME="${CLOUDFLARE_TUNNEL_NAME:-}"
-TUNNEL_CONFIG="${CLOUDFLARE_TUNNEL_CONFIG:-}"
-if [[ -z "$TUNNEL_NAME" && -x .venv/bin/python && -f .env ]]; then
-  TUNNEL_NAME="$(.venv/bin/python -c 'from dotenv import dotenv_values; print(dotenv_values(".env").get("CLOUDFLARE_TUNNEL_NAME") or "")')"
-fi
-if [[ -z "$TUNNEL_CONFIG" && -x .venv/bin/python && -f .env ]]; then
-  TUNNEL_CONFIG="$(.venv/bin/python -c 'from dotenv import dotenv_values; print(dotenv_values(".env").get("CLOUDFLARE_TUNNEL_CONFIG") or "")')"
+if ! command -v ngrok >/dev/null 2>&1; then
+  echo "ngrok Agent v3 is required for the no-custom-domain setup." >&2
+  echo "Install it from https://ngrok.com/download, then configure your account token with:" >&2
+  echo "  ngrok config add-authtoken <YOUR_NGROK_AUTHTOKEN>" >&2
+  exit 2
 fi
 
-if [[ -n "$TUNNEL_NAME" ]]; then
-  TUNNEL_CONFIG="${TUNNEL_CONFIG:-$HOME/.cloudflared/config.yml}"
-  TUNNEL_CONFIG="${TUNNEL_CONFIG/#\~/$HOME}"
-  [[ -f "$TUNNEL_CONFIG" ]] || {
-    echo "Named tunnel config not found: $TUNNEL_CONFIG"
-    echo "Create it under ~/.cloudflared/config.yml or set CLOUDFLARE_TUNNEL_CONFIG."
+# Read only the non-secret listener port. Never source .env as shell code.
+MCP_PORT="${PORT:-$(python3 - <<'PY'
+import re
+from pathlib import Path
+port = "8001"
+env_file = Path(".env")
+if env_file.is_file():
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"""^\s*PORT\s*=\s*["']?(\d+)["']?\s*(?:#.*)?$""", line)
+        if match:
+            port = match.group(1)
+print(port)
+PY
+)}"
+if [[ ! "$MCP_PORT" =~ ^[0-9]+$ ]] || (( MCP_PORT < 1 || MCP_PORT > 65535 )); then
+  echo "Invalid MCP port: $MCP_PORT" >&2
+  exit 2
+fi
+
+if [[ -n "${NGROK_DOMAIN:-}" ]]; then
+  if [[ ! "$NGROK_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "NGROK_DOMAIN must be a hostname only (without scheme or path)." >&2
     exit 2
-  }
-  echo "Starting named Cloudflare Tunnel: $TUNNEL_NAME"
-  exec cloudflared tunnel --config "$TUNNEL_CONFIG" run "$TUNNEL_NAME"
+  fi
+  echo "Starting ngrok HTTPS endpoint on https://$NGROK_DOMAIN -> 127.0.0.1:$MCP_PORT"
+  exec ngrok http "127.0.0.1:$MCP_PORT" --url "https://$NGROK_DOMAIN"
 fi
 
-echo "Starting a temporary Quick Tunnel to 127.0.0.1:8001. Append /mcp to the generated URL."
-echo "Quick Tunnel URLs change after restart; use a named tunnel for OAuth callbacks."
-echo "Stop with Ctrl+C."
-exec cloudflared tunnel --url http://127.0.0.1:8001
+echo "Starting ngrok HTTPS endpoint on your account's assigned free dev domain."
+echo "Upstream: 127.0.0.1:$MCP_PORT ; MCP URL ends with /mcp"
+exec ngrok http "127.0.0.1:$MCP_PORT"
