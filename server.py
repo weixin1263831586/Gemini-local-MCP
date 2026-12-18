@@ -224,17 +224,17 @@ def _rg_exclusion_globs() -> list[str]:
 
 
 def _git_sensitive_pathspecs() -> list[str]:
-    """Git pathspec exclusions aligned with _is_sensitive, including mixed-case names."""
+    """Git pathspec exclusions aligned with _is_sensitive, including root and nested paths."""
     patterns = [
-        "**/.env*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
-        "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8",
-        "**/*.secret", "**/*.token", "**/id_rsa", "**/id_ed25519",
-        "**/authorized_keys", "**/known_hosts", "**/credentials.json",
-        "**/service-account.json", "**/secrets.json", "**/.netrc",
-        "**/.npmrc", "**/.pypirc", "**/*credential*", "**/*secret*",
-        "**/*token*",
+        "*.env*", "*.ssh/**", "*.aws/**", "*.gnupg/**",
+        "*.pem", "*.key", "*.p12", "*.pfx", "*.p8",
+        "*.secret", "*.token", "*id_rsa", "*id_ed25519",
+        "*authorized_keys", "*known_hosts", "*credentials.json",
+        "*service-account.json", "*secrets.json", "*.netrc",
+        "*.npmrc", "*.pypirc", "*credential*", "*secret*",
+        "*token*",
     ]
-    patterns.extend(f"**/{name}/**" for name in sorted(IGNORE_DIRS | BLOCKED_DIRS))
+    patterns.extend(f"*{name}/**" for name in sorted(IGNORE_DIRS | BLOCKED_DIRS))
     return [f":(exclude,icase){pattern}" for pattern in patterns]
 
 def _require_write_confirmation(token: str) -> None:
