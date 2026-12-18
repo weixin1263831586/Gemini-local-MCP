@@ -62,7 +62,7 @@ class WorkspaceSecurityTests(unittest.TestCase):
                 (root / name).write_text("changed-" + name, encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=root, check=True)
             with patch.object(server, "WORKSPACE", root):
-                output = server.git_diff(staged=True)
+                output = server.git_diff.fn(staged=True)
             self.assertIn("safe.txt", output)
             for marker in ("token.txt", "API_TOKEN.json", "prod_credentials.json", "client-secret.yaml"):
                 self.assertNotIn(marker, output)
@@ -75,11 +75,11 @@ class WorkspaceSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
-                result = server.write_file("nested/new.txt", "hello\nworld", "write-secret")
+                result = server.write_file.fn("nested/new.txt", "hello\nworld", "write-secret")
                 self.assertTrue(result["written"])
                 self.assertEqual((root / "nested" / "new.txt").read_text(encoding="utf-8"), "hello\\nworld")
-                self.assertIn("1: hello", server.read_file("nested/new.txt")["content"])
-                beyond = server.read_file("nested/new.txt", start_line=50, end_line=60)
+                self.assertIn("1: hello", server.read_file.fn("nested/new.txt")["content"])
+                beyond = server.read_file.fn("nested/new.txt", start_line=50, end_line=60)
                 self.assertEqual(beyond["content"], "")
 
     def test_read_and_write_reject_final_symlinks(self):
@@ -91,9 +91,9 @@ class WorkspaceSecurityTests(unittest.TestCase):
             try:
                 with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
                     with self.assertRaises(PermissionError):
-                        server.read_file("linked.txt")
+                        server.read_file.fn("linked.txt")
                     with self.assertRaises(PermissionError):
-                        server.write_file("linked.txt", "overwrite", "write-secret")
+                        server.write_file.fn("linked.txt", "overwrite", "write-secret")
                 self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
             finally:
                 outside.unlink()
