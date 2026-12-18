@@ -77,7 +77,7 @@ class WorkspaceSecurityTests(unittest.TestCase):
             with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
                 result = server.write_file.fn("nested/new.txt", "hello\nworld", "write-secret")
                 self.assertTrue(result["written"])
-                self.assertEqual((root / "nested" / "new.txt").read_text(encoding="utf-8"), "hello\\nworld")
+                self.assertEqual((root / "nested" / "new.txt").read_text(encoding="utf-8"), "hello\nworld")
                 self.assertIn("1: hello", server.read_file.fn("nested/new.txt")["content"])
                 beyond = server.read_file.fn("nested/new.txt", start_line=50, end_line=60)
                 self.assertEqual(beyond["content"], "")
