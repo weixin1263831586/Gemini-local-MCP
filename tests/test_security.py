@@ -75,7 +75,7 @@ class WorkspaceSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
-                result = server.write_file("nested/new.txt", "hello\\nworld", "write-secret")
+                result = server.write_file("nested/new.txt", "hello\nworld", "write-secret")
                 self.assertTrue(result["written"])
                 self.assertEqual((root / "nested" / "new.txt").read_text(encoding="utf-8"), "hello\\nworld")
                 self.assertIn("1: hello", server.read_file("nested/new.txt")["content"])
