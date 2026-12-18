@@ -110,4 +110,38 @@ class WorkspaceSecurityTests(unittest.TestCase):
             with patch.object(server, "WORKSPACE", root):
                 self.assertEqual(server._validate_pytest_selectors(["tests/test_sample.py::test_ok"]), ["tests/test_sample.py::test_ok"])
 
+
+class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_google_verifier_accepts_only_verified_allowlisted_email(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        verifier = server.AllowlistedGoogleTokenVerifier({"Owner@example.com"})
+        accepted = SimpleNamespace(claims={"google_user_data": {
+            "email": "owner@example.com", "verified_email": True
+        }})
+        with patch.object(server.GoogleTokenVerifier, "verify_token", new=AsyncMock(return_value=accepted)):
+            self.assertIs(await verifier.verify_token("google-access-token"), accepted)
+
+    async def test_google_verifier_rejects_unlisted_or_unverified_email(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        verifier = server.AllowlistedGoogleTokenVerifier({"owner@example.com"})
+        for user_data in (
+            {"email": "other@example.com", "verified_email": True},
+            {"email": "owner@example.com", "verified_email": False},
+        ):
+            with self.subTest(user_data=user_data):
+                token = SimpleNamespace(claims={"google_user_data": user_data})
+                with patch.object(server.GoogleTokenVerifier, "verify_token", new=AsyncMock(return_value=token)):
+                    self.assertIsNone(await verifier.verify_token("google-access-token"))
+
+    def test_google_email_allowlist_parser_normalizes_and_validates(self):
+        self.assertEqual(
+            server._parse_allowed_google_emails(" Owner@Example.com,second@example.org "),
+            {"owner@example.com", "second@example.org"},
+        )
+        with self.assertRaises(RuntimeError):
+            server._parse_allowed_google_emails("not-an-email")
+
+
 if __name__ == "__main__": unittest.main()
