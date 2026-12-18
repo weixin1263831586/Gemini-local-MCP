@@ -73,7 +73,7 @@ class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
 
 def _parse_allowed_google_emails(raw: str) -> set[str]:
     emails = {item.strip().casefold() for item in raw.split(",") if item.strip()}
-    if not emails or any(not re.fullmatch(r"[^@\\s]+@[^@\\s]+\\.[^@\\s]+", item) for item in emails):
+    if not emails or any(not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", item) for item in emails):
         raise RuntimeError("GEMINI_MCP_ALLOWED_GOOGLE_EMAILS must contain one or more valid email addresses.")
     return emails
 
