@@ -36,9 +36,10 @@ class WorkspaceSecurityTests(unittest.TestCase):
         git_specs = server._git_sensitive_pathspecs()
         for pattern in ("**/*credential*", "**/*secret*", "**/*token*"):
             self.assertIn(pattern, rg_globs)
+        for pattern in ("*credential*", "*secret*", "*token*"):
             self.assertIn(f":(exclude,icase){pattern}", git_specs)
         self.assertTrue(any("**/.env*" in item for item in rg_globs))
-        self.assertTrue(any(":(exclude,icase)**/.env*" == item for item in git_specs))
+        self.assertIn(":(exclude,icase)*.env*", git_specs)
 
     def test_git_diff_does_not_return_sensitive_filename_variants(self):
         import subprocess
