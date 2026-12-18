@@ -4,9 +4,11 @@ on:
     branches:
       - main
       - fix/**
+      - feature/**
   pull_request:
     branches:
       - main
+      - fix/**
 permissions:
   contents: read
 jobs:
