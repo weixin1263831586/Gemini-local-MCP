@@ -113,7 +113,11 @@ def _open_parent_directory(raw: str, *, create: bool = False) -> tuple[int, str]
             except FileNotFoundError:
                 if not create:
                     raise
-                os.mkdir(part, mode=0o755, dir_fd=fd)
+                try:
+                    os.mkdir(part, mode=0o755, dir_fd=fd)
+                except FileExistsError:
+                    # Another creator won the race; O_NOFOLLOW below still validates it.
+                    pass
                 next_fd = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
