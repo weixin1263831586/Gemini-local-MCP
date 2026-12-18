@@ -30,10 +30,74 @@ class WorkspaceSecurityTests(unittest.TestCase):
     def test_sensitive_paths_blocked(self):
         for name in (".env", ".env.production", "id_rsa", "private.pem", ".aws/credentials", "prod_credentials.json", "client-secret.yaml"):
             with self.subTest(name=name): self.assertTrue(server._is_sensitive(Path(name)))
+
+    def test_search_and_diff_exclusions_cover_token_variants_case_insensitively(self):
+        rg_globs = server._rg_exclusion_globs()
+        git_specs = server._git_sensitive_pathspecs()
+        for pattern in ("**/*credential*", "**/*secret*", "**/*token*"):
+            self.assertIn(pattern, rg_globs)
+        for pattern in ("*credential*", "*secret*", "*token*"):
+            self.assertIn(f":(exclude,icase){pattern}", git_specs)
+        self.assertTrue(any("**/.env*" in item for item in rg_globs))
+        self.assertIn(":(exclude,icase)*.env*", git_specs)
+
+    def test_git_diff_does_not_return_sensitive_filename_variants(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            files = {
+                "safe.txt": "safe-before",
+                "token.txt": "token-before",
+                "API_TOKEN.json": "upper-token-before",
+                "prod_credentials.json": "credential-before",
+                "client-secret.yaml": "secret-before",
+            }
+            for name, value in files.items():
+                (root / name).write_text(value, encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Security Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "baseline"], cwd=root, check=True)
+            for name in files:
+                (root / name).write_text("changed-" + name, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            with patch.object(server, "WORKSPACE", root):
+                output = server.git_diff.fn(staged=True)
+            self.assertIn("safe.txt", output)
+            for marker in ("token.txt", "API_TOKEN.json", "prod_credentials.json", "client-secret.yaml"):
+                self.assertNotIn(marker, output)
     def test_write_requires_separate_confirmation(self):
         with patch.object(server, "CONFIRM_TOKEN", "write-secret"):
             with self.assertRaises(PermissionError): server._require_write_confirmation("wrong")
             server._require_write_confirmation("write-secret")
+
+    def test_write_and_read_use_workspace_relative_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
+                result = server.write_file.fn("nested/new.txt", "hello\nworld", "write-secret")
+                self.assertTrue(result["written"])
+                self.assertEqual((root / "nested" / "new.txt").read_text(encoding="utf-8"), "hello\nworld")
+                self.assertIn("1: hello", server.read_file.fn("nested/new.txt")["content"])
+                beyond = server.read_file.fn("nested/new.txt", start_line=50, end_line=60)
+                self.assertEqual(beyond["content"], "")
+
+    def test_read_and_write_reject_final_symlinks(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            outside = root.parent / (root.name + "-outside.txt")
+            outside.write_text("outside", encoding="utf-8")
+            (root / "linked.txt").symlink_to(outside)
+            try:
+                with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
+                    with self.assertRaises(PermissionError):
+                        server.read_file.fn("linked.txt")
+                    with self.assertRaises(PermissionError):
+                        server.write_file.fn("linked.txt", "overwrite", "write-secret")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
+            finally:
+                outside.unlink()
     def test_check_catalog_has_no_shell(self):
         for command in server.CHECKS.values():
             self.assertNotIn("shell", command); self.assertNotIn("bash", command); self.assertNotIn("sh", command)

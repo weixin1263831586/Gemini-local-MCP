@@ -1,5 +1,5 @@
 from __future__ import annotations
-import fnmatch, hmac, os, re, shlex, subprocess, tempfile
+import fnmatch, hmac, os, re, secrets, shlex, stat, subprocess
 from pathlib import Path
 from typing import Any
 from dotenv import load_dotenv
@@ -94,6 +94,67 @@ def _require_accessible(raw: str) -> Path:
         raise PermissionError("Sensitive or generated paths are blocked from MCP access.")
     return target
 
+def _open_parent_directory(raw: str, *, create: bool = False) -> tuple[int, str]:
+    """Open a workspace-relative parent using directory descriptors and O_NOFOLLOW."""
+    _require_accessible(raw)
+    supplied = Path(raw)
+    name = supplied.name
+    if name in ("", ".", ".."):
+        raise ValueError("A file path inside the workspace is required.")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(WORKSPACE, flags)
+    try:
+        for part in supplied.parts[:-1]:
+            if part in ("", ".", ".."):
+                raise ValueError("Invalid workspace path component.")
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o755, dir_fd=fd)
+                except FileExistsError:
+                    # Another creator won the race; O_NOFOLLOW below still validates it.
+                    pass
+                next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd, name
+    except BaseException:
+        os.close(fd)
+        raise
+
+def _rg_exclusion_globs() -> list[str]:
+    """Return case-insensitive ripgrep globs matching the path access policy."""
+    patterns = [
+        "**/.env*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
+        "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8",
+        "**/*.secret", "**/*.token", "**/id_rsa", "**/id_ed25519",
+        "**/authorized_keys", "**/known_hosts", "**/credentials.json",
+        "**/service-account.json", "**/secrets.json", "**/.netrc",
+        "**/.npmrc", "**/.pypirc", "**/*credential*", "**/*secret*",
+        "**/*token*",
+    ]
+    patterns.extend(f"**/{name}/**" for name in sorted(IGNORE_DIRS | BLOCKED_DIRS))
+    return patterns
+
+
+def _git_sensitive_pathspecs() -> list[str]:
+    """Git pathspec exclusions aligned with _is_sensitive, including root and nested paths."""
+    patterns = [
+        "*.env*", "*.ssh/**", "*.aws/**", "*.gnupg/**",
+        "*.pem", "*.key", "*.p12", "*.pfx", "*.p8",
+        "*.secret", "*.token", "*id_rsa", "*id_ed25519",
+        "*authorized_keys", "*known_hosts", "*credentials.json",
+        "*service-account.json", "*secrets.json", "*.netrc",
+        "*.npmrc", "*.pypirc", "*credential*", "*secret*",
+        "*token*",
+    ]
+    patterns.extend(f"*{name}/**" for name in sorted(IGNORE_DIRS | BLOCKED_DIRS))
+    return [f":(exclude,icase){pattern}" for pattern in patterns]
+
 def _require_write_confirmation(token: str) -> None:
     if not CONFIRM_TOKEN: raise PermissionError("Writes are disabled; configure GEMINI_MCP_CONFIRM_TOKEN.")
     if not token or not hmac.compare_digest(token, CONFIRM_TOKEN):
@@ -141,16 +202,38 @@ def list_files(path: str = ".", pattern: str = "*", limit: int = 300) -> dict[st
 @mcp.tool()
 def read_file(path: str, start_line: int = 1, end_line: int = 400) -> dict[str, Any]:
     """Read a bounded UTF-8 text file; sensitive, symlink and binary files are rejected."""
-    target = _require_accessible(path)
-    if not target.is_file(): raise ValueError("File does not exist.")
-    size = target.stat().st_size
-    if size > MAX_READ_BYTES: raise ValueError(f"File is {size} bytes; limit is {MAX_READ_BYTES}.")
-    data = target.read_bytes()
-    if b"\x00" in data: raise ValueError("Binary file is not supported.")
-    try: lines = data.decode("utf-8").splitlines()
-    except UnicodeDecodeError as exc: raise ValueError("File is not valid UTF-8 text.") from exc
-    start = max(1, int(start_line)); end = max(start, min(int(end_line), start + 999, len(lines)))
-    return {"path": target.relative_to(WORKSPACE).as_posix(), "total_lines": len(lines),
+    parent_fd, name = _open_parent_directory(path)
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(name, flags, dir_fd=parent_fd)
+        try:
+            metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError("Target must be a regular file.")
+            if metadata.st_size > MAX_READ_BYTES:
+                raise ValueError(f"File is {metadata.st_size} bytes; limit is {MAX_READ_BYTES}.")
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read(MAX_READ_BYTES + 1)
+            if len(data) > MAX_READ_BYTES:
+                raise ValueError(f"File exceeds {MAX_READ_BYTES} bytes.")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    finally:
+        os.close(parent_fd)
+    if b"\x00" in data:
+        raise ValueError("Binary file is not supported.")
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError("File is not valid UTF-8 text.") from exc
+    start = max(1, int(start_line))
+    requested_end = max(start, int(end_line))
+    end = min(requested_end, start + 999, len(lines))
+    return {"path": Path(path).as_posix(), "total_lines": len(lines),
         "start_line": start, "end_line": end,
         "content": "\n".join(f"{i}: {lines[i-1]}" for i in range(start, end+1))}
 
@@ -164,13 +247,8 @@ def search_text(query: str, path: str = ".", glob: str = "*", case_insensitive: 
     limit = max(1, min(int(limit), MAX_SEARCH_MATCHES))
     cmd = ["rg", "--line-number", "--no-heading", "--color", "never", "--no-messages",
         "--no-follow", "--max-columns", "500", "--max-columns-preview", "--glob", glob]
-    excluded = ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
-        "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8", "**/*.secret", "**/*.token",
-        "**/id_rsa", "**/id_ed25519", "**/credentials.json", "**/service-account.json",
-        "**/secrets.json", "**/.netrc", "**/.npmrc", "**/.pypirc",
-        "**/*credential*", "**/*secret*", "**/*_token.*", "**/*-token.*"]
-    excluded += [f"**/{name}/**" for name in sorted(IGNORE_DIRS)]
-    for item in excluded: cmd += ["--glob", f"!{item}"]
+    for item in _rg_exclusion_globs():
+        cmd += ["--iglob", f"!{item}"]
     if case_insensitive: cmd.append("--ignore-case")
     cmd += ["--max-count", "100", "--", query, str(base)]
     try: proc = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=30, check=False)
@@ -192,39 +270,66 @@ def git_diff(staged: bool = False, path: str = "") -> str:
     if staged: cmd.append("--cached")
     cmd.append("--")
     if path: cmd.append(_require_accessible(path).relative_to(WORKSPACE).as_posix())
-    cmd += [":(exclude)**/.env", ":(exclude)**/.env.*",
-        ":(exclude)**/.ssh/**", ":(exclude)**/.aws/**", ":(exclude)**/.gnupg/**",
-        ":(exclude)**/*.pem",
-        ":(exclude)**/*.key", ":(exclude)**/*.p12", ":(exclude)**/*.pfx",
-        ":(exclude)**/*.p8", ":(exclude)**/*.secret", ":(exclude)**/*.token",
-        ":(exclude)**/credentials.json", ":(exclude)**/service-account.json",
-        ":(exclude)**/secrets.json", ":(exclude)**/.netrc", ":(exclude)**/.npmrc", ":(exclude)**/.pypirc",
-        ":(exclude)**/*credential*", ":(exclude)**/*secret*", ":(exclude)**/*_token.*", ":(exclude)**/*.token"]
+    cmd += _git_sensitive_pathspecs()
     return _run_git(cmd, max_output=120000)
 
 @mcp.tool()
 def write_file(path: str, content: str, confirmation_token: str) -> dict[str, Any]:
     """Atomically create/replace one UTF-8 file; requires separate local confirmation."""
     _require_write_confirmation(confirmation_token)
-    target = _require_accessible(path)
-    if target == WORKSPACE or target.is_dir(): raise ValueError("Target must be a file path inside the workspace.")
-    if not isinstance(content, str): raise ValueError("content must be text.")
+    _require_accessible(path)
+    if Path(path).name in ("", ".", ".."):
+        raise ValueError("Target must be a file path inside the workspace.")
+    if not isinstance(content, str):
+        raise ValueError("content must be text.")
     encoded = content.encode("utf-8")
-    if len(encoded) > MAX_WRITE_BYTES: raise ValueError(f"Content exceeds {MAX_WRITE_BYTES} bytes.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target = _require_accessible(path)
-    if target.exists() and (target.is_symlink() or not target.is_file()):
-        raise ValueError("Target must be a regular file.")
-    fd, temporary = tempfile.mkstemp(prefix=".gemini-mcp-", dir=str(target.parent))
+    if len(encoded) > MAX_WRITE_BYTES:
+        raise ValueError(f"Content exceeds {MAX_WRITE_BYTES} bytes.")
+
+    parent_fd, name = _open_parent_directory(path, create=True)
+    temporary = f".gemini-mcp-{secrets.token_hex(12)}"
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded); handle.flush(); os.fsync(handle.fileno())
-        target = _require_accessible(path)
-        os.replace(temporary, target)
+        try:
+            existing = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError("Target must be a regular file; symlinks are not accepted.")
+            mode = stat.S_IMODE(existing.st_mode)
+        except FileNotFoundError:
+            mode = 0o666
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(temporary, flags, mode, dir_fd=parent_fd)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            raise
+
+        # Rename is relative to the already-open parent directory, so a swapped
+        # symlink in an ancestor cannot redirect the write outside the workspace.
+        try:
+            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISREG(current.st_mode):
+                raise ValueError("Target must remain a regular file.")
+        except FileNotFoundError:
+            pass
+        os.replace(temporary, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
     finally:
-        try: os.unlink(temporary)
-        except FileNotFoundError: pass
-    return {"written": True, "path": target.relative_to(WORKSPACE).as_posix(), "bytes": len(encoded)}
+        try:
+            os.unlink(temporary, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        os.close(parent_fd)
+
+    return {"written": True, "path": Path(path).as_posix(), "bytes": len(encoded)}
 
 _PYTEST_SELECTOR = re.compile(r"^[A-Za-z0-9_./:-]+$")
 def _validate_pytest_selectors(extra_args: list[str]) -> list[str]:
