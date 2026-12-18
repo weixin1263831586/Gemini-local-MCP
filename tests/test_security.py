@@ -28,7 +28,7 @@ class WorkspaceSecurityTests(unittest.TestCase):
             finally:
                 (root / "link").unlink(); outside.rmdir()
     def test_sensitive_paths_blocked(self):
-        for name in (".env", ".env.production", "id_rsa", "private.pem", ".aws/credentials"):
+        for name in (".env", ".env.production", "id_rsa", "private.pem", ".aws/credentials", "prod_credentials.json", "client-secret.yaml"):
             with self.subTest(name=name): self.assertTrue(server._is_sensitive(Path(name)))
     def test_write_requires_separate_confirmation(self):
         with patch.object(server, "CONFIRM_TOKEN", "write-secret"):

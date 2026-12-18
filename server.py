@@ -30,6 +30,11 @@ IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_
 BLOCKED_DIRS = {".ssh", ".aws", ".gnupg"}
 BLOCKED_NAMES = {".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "authorized_keys", "known_hosts", "credentials.json", "service-account.json", "secrets.json"}
 BLOCKED_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".p8", ".secret", ".token"}
+SENSITIVE_NAME = re.compile(r"(^|[._-])(secret|secrets|credential|credentials|token|tokens)([._-]|$)", re.IGNORECASE)
+KKAGENT_ENABLED = (
+    register_kkagent_tools is not None
+    and os.environ.get("KKAGENT_ENABLED", "false").strip().lower() == "true"
+)
 CHECKS: dict[str, list[str]] = {
     "git_status": ["git", "status", "--short", "--branch"],
     "git_diff": ["git", "diff", "--no-ext-diff", "--"],
@@ -80,7 +85,7 @@ def _is_sensitive(relative: Path) -> bool:
         lower = part.lower()
         if lower in IGNORE_DIRS or lower in BLOCKED_DIRS or lower in BLOCKED_NAMES or lower.startswith(".env"):
             return True
-        if Path(lower).suffix in BLOCKED_SUFFIXES: return True
+        if Path(lower).suffix in BLOCKED_SUFFIXES or SENSITIVE_NAME.search(lower): return True
     return False
 
 def _require_accessible(raw: str) -> Path:
@@ -106,7 +111,7 @@ def workspace_info() -> dict[str, Any]:
     return {"workspace": str(WORKSPACE), "exists": WORKSPACE.is_dir(),
         "git_repository": (WORKSPACE / ".git").exists(), "write_enabled": bool(CONFIRM_TOKEN),
         "http_auth_enabled": True, "max_read_bytes": MAX_READ_BYTES, "max_write_bytes": MAX_WRITE_BYTES,
-        "checks": sorted(CHECKS), "kkagent_enabled": os.environ.get("KKAGENT_ENABLED", "false").lower() == "true"}
+        "checks": sorted(CHECKS), "kkagent_enabled": KKAGENT_ENABLED}
 
 @mcp.tool()
 def list_files(path: str = ".", pattern: str = "*", limit: int = 300) -> dict[str, Any]:
@@ -129,9 +134,9 @@ def list_files(path: str = ".", pattern: str = "*", limit: int = 300) -> dict[st
             rel = relpath.as_posix()
             if fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel, pattern):
                 items.append(rel)
-                if len(items) >= limit: truncated = True; break
+                if len(items) > limit: truncated = True; break
         if truncated: break
-    return {"files": items, "count": len(items), "truncated": truncated}
+    return {"files": items[:limit], "count": min(len(items), limit), "truncated": truncated}
 
 @mcp.tool()
 def read_file(path: str, start_line: int = 1, end_line: int = 400) -> dict[str, Any]:
@@ -186,11 +191,14 @@ def git_diff(staged: bool = False, path: str = "") -> str:
     if staged: cmd.append("--cached")
     cmd.append("--")
     if path: cmd.append(_require_accessible(path).relative_to(WORKSPACE).as_posix())
-    cmd += [":(exclude)**/.env", ":(exclude)**/.env.*", ":(exclude)**/*.pem",
+    cmd += [":(exclude)**/.env", ":(exclude)**/.env.*",
+        ":(exclude)**/.ssh/**", ":(exclude)**/.aws/**", ":(exclude)**/.gnupg/**",
+        ":(exclude)**/*.pem",
         ":(exclude)**/*.key", ":(exclude)**/*.p12", ":(exclude)**/*.pfx",
         ":(exclude)**/*.p8", ":(exclude)**/*.secret", ":(exclude)**/*.token",
         ":(exclude)**/credentials.json", ":(exclude)**/service-account.json",
-        ":(exclude)**/secrets.json", ":(exclude)**/.netrc", ":(exclude)**/.npmrc", ":(exclude)**/.pypirc"]
+        ":(exclude)**/secrets.json", ":(exclude)**/.netrc", ":(exclude)**/.npmrc", ":(exclude)**/.pypirc",
+        ":(exclude)**/*credential*", ":(exclude)**/*secret*", ":(exclude)**/*_token.*", ":(exclude)**/*.token"]
     return _run_git(cmd, max_output=120000)
 
 @mcp.tool()
@@ -245,7 +253,7 @@ def run_check(check_name: str, extra_args: list[str] | None = None) -> dict[str,
     return {"check": check_name, "command": shlex.join(cmd), "exit_code": proc.returncode,
         "passed": proc.returncode == 0, "stdout": proc.stdout[-60000:], "stderr": proc.stderr[-30000:]}
 
-if register_kkagent_tools is not None and os.environ.get("KKAGENT_ENABLED", "false").lower() == "true":
+if KKAGENT_ENABLED:
     if not os.environ.get("KKAGENT_MCP_URL", "").strip() or not os.environ.get("KKAGENT_MCP_HTTP_TOKEN", "").strip():
         raise RuntimeError("KKAGENT_ENABLED=true requires KKAGENT_MCP_URL and KKAGENT_MCP_HTTP_TOKEN.")
     register_kkagent_tools(mcp, workspace=WORKSPACE)
