@@ -111,4 +111,69 @@ class WorkspaceSecurityTests(unittest.TestCase):
             with patch.object(server, "WORKSPACE", root):
                 self.assertEqual(server._validate_pytest_selectors(["tests/test_sample.py::test_ok"]), ["tests/test_sample.py::test_ok"])
 
+
+class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_google_verifier_accepts_only_verified_allowlisted_email(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        verifier = server.AllowlistedGoogleTokenVerifier({"Owner@example.com"})
+        accepted = SimpleNamespace(claims={"google_user_data": {
+            "email": "owner@example.com", "verified_email": True
+        }})
+        with patch.object(server.GoogleTokenVerifier, "verify_token", new=AsyncMock(return_value=accepted)):
+            self.assertIs(await verifier.verify_token("google-access-token"), accepted)
+
+    async def test_google_verifier_rejects_unlisted_or_unverified_email(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        verifier = server.AllowlistedGoogleTokenVerifier({"owner@example.com"})
+        for user_data in (
+            {"email": "other@example.com", "verified_email": True},
+            {"email": "owner@example.com", "verified_email": False},
+        ):
+            with self.subTest(user_data=user_data):
+                token = SimpleNamespace(claims={"google_user_data": user_data})
+                with patch.object(server.GoogleTokenVerifier, "verify_token", new=AsyncMock(return_value=token)):
+                    self.assertIsNone(await verifier.verify_token("google-access-token"))
+
+    def test_google_email_allowlist_parser_normalizes_and_validates(self):
+        self.assertEqual(
+            server._parse_allowed_google_emails(" Owner@Example.com,second@example.org "),
+            {"owner@example.com", "second@example.org"},
+        )
+        with self.assertRaises(RuntimeError):
+            server._parse_allowed_google_emails("not-an-email")
+
+    def test_google_oauth_provider_uses_pkce_and_google_redirect_allowlist(self):
+        env = {
+            "GEMINI_MCP_PUBLIC_BASE_URL": "https://mcp.example.com",
+            "GEMINI_MCP_GOOGLE_CLIENT_ID": "client-id",
+            "GEMINI_MCP_GOOGLE_CLIENT_SECRET": "client-secret",
+            "GEMINI_MCP_ALLOWED_GOOGLE_EMAILS": "owner@example.com",
+            "GEMINI_MCP_JWT_SIGNING_KEY": "s" * 48,
+        }
+        with patch.object(server, "AUTH_MODE", "google_oauth"), patch.dict("os.environ", env):
+            with patch.object(server, "OAuthProxy", return_value=object()) as proxy:
+                provider = server._build_auth_provider()
+        self.assertIs(provider, proxy.return_value)
+        options = proxy.call_args.kwargs
+        self.assertEqual(options["base_url"], "https://mcp.example.com")
+        self.assertTrue(options["forward_pkce"])
+        self.assertTrue(options["require_authorization_consent"])
+        self.assertEqual(options["valid_scopes"], ["openid", "email"])
+        self.assertIn("https://oauth-redirect.googleusercontent.com/r/*", options["allowed_client_redirect_uris"])
+
+    def test_google_oauth_rejects_non_https_public_url(self):
+        env = {
+            "GEMINI_MCP_PUBLIC_BASE_URL": "http://mcp.example.com",
+            "GEMINI_MCP_GOOGLE_CLIENT_ID": "client-id",
+            "GEMINI_MCP_GOOGLE_CLIENT_SECRET": "client-secret",
+            "GEMINI_MCP_ALLOWED_GOOGLE_EMAILS": "owner@example.com",
+            "GEMINI_MCP_JWT_SIGNING_KEY": "s" * 48,
+        }
+        with patch.object(server, "AUTH_MODE", "google_oauth"), patch.dict("os.environ", env):
+            with self.assertRaises(RuntimeError):
+                server._build_auth_provider()
+
+
 if __name__ == "__main__": unittest.main()
