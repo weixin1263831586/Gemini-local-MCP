@@ -9,7 +9,7 @@ if ! command -v ngrok >/dev/null 2>&1; then
   exit 2
 fi
 
-# Read only the non-secret listener port. Never source .env as shell code.
+# Read only non-secret settings. Never source .env as shell code.
 MCP_PORT="${PORT:-$(python3 - <<'PY'
 import re
 from pathlib import Path
@@ -23,12 +23,26 @@ if env_file.is_file():
 print(port)
 PY
 )}"
+NGROK_DOMAIN="${NGROK_DOMAIN:-$(python3 - <<'PY'
+import re
+from pathlib import Path
+domain = ""
+env_file = Path(".env")
+if env_file.is_file():
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"""^\s*NGROK_DOMAIN\s*=\s*["']?([A-Za-z0-9.-]+)["']?\s*(?:#.*)?$""", line)
+        if match:
+            domain = match.group(1)
+print(domain)
+PY
+)}"
+
 if [[ ! "$MCP_PORT" =~ ^[0-9]+$ ]] || (( MCP_PORT < 1 || MCP_PORT > 65535 )); then
   echo "Invalid MCP port: $MCP_PORT" >&2
   exit 2
 fi
 
-if [[ -n "${NGROK_DOMAIN:-}" ]]; then
+if [[ -n "$NGROK_DOMAIN" ]]; then
   if [[ ! "$NGROK_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
     echo "NGROK_DOMAIN must be a hostname only (without scheme or path)." >&2
     exit 2
