@@ -1,10 +1,14 @@
 from __future__ import annotations
 import fnmatch, hmac, os, re, secrets, shlex, stat, subprocess
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).with_name(".env"), override=False)
 from fastmcp import FastMCP
+from fastmcp.server.auth.auth import AccessToken
+from fastmcp.server.auth.oauth_proxy import OAuthProxy
+from fastmcp.server.auth.providers.google import GoogleTokenVerifier
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 try:
     from kkagent_adapter import register_kkagent_tools
@@ -13,6 +17,7 @@ except ImportError:
 
 APP_NAME = "Gemini Local Workspace"
 WORKSPACE = Path(os.environ.get("GEMINI_MCP_WORKSPACE", ".")).expanduser().resolve()
+AUTH_MODE = os.environ.get("GEMINI_MCP_AUTH_MODE", "static").strip().lower()
 AUTH_TOKEN = os.environ.get("GEMINI_MCP_AUTH_TOKEN", "").strip()
 CONFIRM_TOKEN = os.environ.get("GEMINI_MCP_CONFIRM_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8001"))
@@ -47,17 +52,94 @@ CHECKS: dict[str, list[str]] = {
     "cargo_fmt_check": ["cargo", "fmt", "--all", "--", "--check"],
     "npm_test": ["npm", "test", "--", "--runInBand"],
 }
-if len(AUTH_TOKEN) < 32:
-    raise RuntimeError("GEMINI_MCP_AUTH_TOKEN is required (32+ chars); generate with openssl rand -hex 32.")
-if CONFIRM_TOKEN and hmac.compare_digest(CONFIRM_TOKEN, AUTH_TOKEN):
-    raise RuntimeError("HTTP auth and write-confirmation tokens must be different.")
+class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
+    """Verify Google identity tokens and restrict MCP access to configured accounts."""
+
+    def __init__(self, allowed_emails: set[str]):
+        super().__init__(required_scopes=["openid", "email"])
+        self.allowed_emails = {email.casefold() for email in allowed_emails}
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        access = await super().verify_token(token)
+        if access is None:
+            return None
+        user_data = access.claims.get("google_user_data") or {}
+        email = str(user_data.get("email") or access.claims.get("email") or "").strip().casefold()
+        verified = user_data.get("verified_email")
+        if not email or email not in self.allowed_emails or verified is not True:
+            return None
+        return access
+
+
+def _parse_allowed_google_emails(raw: str) -> set[str]:
+    emails = {item.strip().casefold() for item in raw.split(",") if item.strip()}
+    if not emails or any(not re.fullmatch(r"[^@\\s]+@[^@\\s]+\\.[^@\\s]+", item) for item in emails):
+        raise RuntimeError("GEMINI_MCP_ALLOWED_GOOGLE_EMAILS must contain one or more valid email addresses.")
+    return emails
+
+
+def _build_auth_provider():
+    if AUTH_MODE == "static":
+        if len(AUTH_TOKEN) < 32:
+            raise RuntimeError("GEMINI_MCP_AUTH_TOKEN is required (32+ chars); generate with openssl rand -hex 32.")
+        if CONFIRM_TOKEN and hmac.compare_digest(CONFIRM_TOKEN, AUTH_TOKEN):
+            raise RuntimeError("HTTP auth and write-confirmation tokens must be different.")
+        return StaticTokenVerifier(
+            tokens={AUTH_TOKEN: {"client_id": "gemini-local-workspace", "scopes": ["workspace:access"]}},
+            required_scopes=["workspace:access"],
+        )
+
+    if AUTH_MODE != "google_oauth":
+        raise RuntimeError("GEMINI_MCP_AUTH_MODE must be 'static' or 'google_oauth'.")
+
+    public_base_url = os.environ.get("GEMINI_MCP_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    parsed = urlsplit(public_base_url)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise RuntimeError("GEMINI_MCP_PUBLIC_BASE_URL must be a stable HTTPS origin without a path, query, or fragment.")
+
+    google_client_id = os.environ.get("GEMINI_MCP_GOOGLE_CLIENT_ID", "").strip()
+    google_client_secret = os.environ.get("GEMINI_MCP_GOOGLE_CLIENT_SECRET", "").strip()
+    if not google_client_id or not google_client_secret:
+        raise RuntimeError("Google OAuth mode requires GEMINI_MCP_GOOGLE_CLIENT_ID and GEMINI_MCP_GOOGLE_CLIENT_SECRET.")
+
+    signing_key = os.environ.get("GEMINI_MCP_JWT_SIGNING_KEY", "").strip()
+    if len(signing_key) < 32:
+        raise RuntimeError("GEMINI_MCP_JWT_SIGNING_KEY must contain at least 32 characters.")
+    allowed_emails = _parse_allowed_google_emails(
+        os.environ.get("GEMINI_MCP_ALLOWED_GOOGLE_EMAILS", "")
+    )
+
+    verifier = AllowlistedGoogleTokenVerifier(allowed_emails)
+    # Gemini's official OAuth redirect URI families. Do not widen this allowlist.
+    gemini_redirect_uris = [
+        "https://oauth-redirect.googleusercontent.com/r/*",
+        "https://oauth-redirect-sandbox.googleusercontent.com/r/*",
+        "https://oauth-redirect-test.googleusercontent.com/r/*",
+        "https://oauth-redirect.googleusercontent.com/a/*",
+        "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
+        "https://oauth-redirect-test.googleusercontent.com/a/*",
+    ]
+    return OAuthProxy(
+        upstream_authorization_endpoint="https://accounts.google.com/o/oauth2/v2/auth",
+        upstream_token_endpoint="https://oauth2.googleapis.com/token",
+        upstream_client_id=google_client_id,
+        upstream_client_secret=google_client_secret,
+        token_verifier=verifier,
+        base_url=public_base_url,
+        redirect_path="/auth/callback",
+        allowed_client_redirect_uris=gemini_redirect_uris,
+        valid_scopes=["openid", "email"],
+        forward_pkce=True,
+        extra_authorize_params={"access_type": "offline", "prompt": "consent"},
+        jwt_signing_key=signing_key,
+        require_authorization_consent=True,
+    )
+
+
 if not WORKSPACE.is_dir(): raise RuntimeError(f"GEMINI_MCP_WORKSPACE is not a directory: {WORKSPACE}")
 if not 1 <= PORT <= 65535: raise RuntimeError("PORT must be between 1 and 65535.")
 
-auth = StaticTokenVerifier(
-    tokens={AUTH_TOKEN: {"client_id": "gemini-local-workspace", "scopes": ["workspace:access"]}},
-    required_scopes=["workspace:access"],
-)
+auth = _build_auth_provider()
 mcp = FastMCP(APP_NAME, auth=auth, instructions=(
     "One local Git workspace only. HTTP bearer authentication is mandatory. "
     "Inspect with read-only tools first. Writes require a separate confirmation token. "
@@ -171,7 +253,7 @@ def workspace_info() -> dict[str, Any]:
     """Return configured workspace and enabled capabilities."""
     return {"workspace": str(WORKSPACE), "exists": WORKSPACE.is_dir(),
         "git_repository": (WORKSPACE / ".git").exists(), "write_enabled": bool(CONFIRM_TOKEN),
-        "http_auth_enabled": True, "max_read_bytes": MAX_READ_BYTES, "max_write_bytes": MAX_WRITE_BYTES,
+        "http_auth_enabled": True, "auth_mode": AUTH_MODE, "max_read_bytes": MAX_READ_BYTES, "max_write_bytes": MAX_WRITE_BYTES,
         "checks": sorted(CHECKS), "kkagent_enabled": KKAGENT_ENABLED}
 
 @mcp.tool()
