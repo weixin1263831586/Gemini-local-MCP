@@ -9,8 +9,8 @@ on:
     branches:
       - main
       - fix/**
-  permissions:
-    contents: read
+permissions:
+  contents: read
 jobs:
   unit:
     runs-on: ubuntu-latest
