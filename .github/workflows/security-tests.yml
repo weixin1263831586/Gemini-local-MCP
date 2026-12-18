@@ -25,5 +25,5 @@ jobs:
         env:
           GEMINI_MCP_AUTH_TOKEN: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
           GEMINI_MCP_CONFIRM_TOKEN: fedcba9876543210fedcba9876543210
-          GEMINI_MCP_WORKSPACE: \${{ github.workspace }}
+          GEMINI_MCP_WORKSPACE: ${{ github.workspace }}
         run: python -m unittest discover -s tests -v
