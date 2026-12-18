@@ -167,7 +167,8 @@ def search_text(query: str, path: str = ".", glob: str = "*", case_insensitive: 
     excluded = ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**",
         "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.p8", "**/*.secret", "**/*.token",
         "**/id_rsa", "**/id_ed25519", "**/credentials.json", "**/service-account.json",
-        "**/secrets.json", "**/.netrc", "**/.npmrc", "**/.pypirc"]
+        "**/secrets.json", "**/.netrc", "**/.npmrc", "**/.pypirc",
+        "**/*credential*", "**/*secret*", "**/*_token.*", "**/*-token.*"]
     excluded += [f"**/{name}/**" for name in sorted(IGNORE_DIRS)]
     for item in excluded: cmd += ["--glob", f"!{item}"]
     if case_insensitive: cmd.append("--ignore-case")
