@@ -70,6 +70,31 @@ class WorkspaceSecurityTests(unittest.TestCase):
         with patch.object(server, "CONFIRM_TOKEN", "write-secret"):
             with self.assertRaises(PermissionError): server._require_write_confirmation("wrong")
             server._require_write_confirmation("write-secret")
+
+    def test_write_and_read_use_workspace_relative_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
+                result = server.write_file("nested/new.txt", "hello\\nworld", "write-secret")
+                self.assertTrue(result["written"])
+                self.assertEqual((root / "nested" / "new.txt").read_text(encoding="utf-8"), "hello\\nworld")
+                self.assertIn("1: hello", server.read_file("nested/new.txt")["content"])
+
+    def test_read_and_write_reject_final_symlinks(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            outside = root.parent / (root.name + "-outside.txt")
+            outside.write_text("outside", encoding="utf-8")
+            (root / "linked.txt").symlink_to(outside)
+            try:
+                with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
+                    with self.assertRaises(PermissionError):
+                        server.read_file("linked.txt")
+                    with self.assertRaises(PermissionError):
+                        server.write_file("linked.txt", "overwrite", "write-secret")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
+            finally:
+                outside.unlink()
     def test_check_catalog_has_no_shell(self):
         for command in server.CHECKS.values():
             self.assertNotIn("shell", command); self.assertNotIn("bash", command); self.assertNotIn("sh", command)
