@@ -62,6 +62,23 @@ For Gemini Apps Developer Mode, prefer `google_oauth` mode instead of trying to 
 
 Do not use a Quick Tunnel hostname for a production OAuth callback: its hostname changes after restart and must exactly match the Google Cloud authorized redirect URI. Cloudflare Tunnel provides HTTPS transport, not user authentication.
 
+To create a stable named tunnel (replace the hostname and UUID with your own values):
+
+    cloudflared tunnel login
+    cloudflared tunnel create gemini-local-mcp
+    cloudflared tunnel route dns gemini-local-mcp mcp.example.com
+
+Create `~/.cloudflared/config.yml`:
+
+    tunnel: <TUNNEL-UUID>
+    credentials-file: /home/your-user/.cloudflared/<TUNNEL-UUID>.json
+    ingress:
+      - hostname: mcp.example.com
+        service: http://127.0.0.1:8001
+      - service: http_status:404
+
+Set `CLOUDFLARE_TUNNEL_NAME=gemini-local-mcp` and `CLOUDFLARE_TUNNEL_CONFIG=/home/your-user/.cloudflared/config.yml` in `.env`. The tunnel script uses the named tunnel when configured and otherwise preserves Quick Tunnel behavior. Keep the tunnel credentials JSON and Cloudflare certificate outside Git.
+
 Google currently lists Gemini custom apps as requiring a personal Google Account, age 18+, US availability, English, and History enabled. Check account eligibility in Gemini before spending time on OAuth setup.
 
 Google guides:
