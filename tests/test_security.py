@@ -145,6 +145,32 @@ class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             server._parse_allowed_google_emails("not-an-email")
 
+    def test_google_oauth_import_does_not_require_static_bearer_token(self):
+        import os
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        env.pop("GEMINI_MCP_AUTH_TOKEN", None)
+        env.update({
+            "GEMINI_MCP_AUTH_MODE": "google_oauth",
+            "GEMINI_MCP_WORKSPACE": str(Path(__file__).resolve().parents[1]),
+            "GEMINI_MCP_PUBLIC_BASE_URL": "https://mcp.example.com",
+            "GEMINI_MCP_GOOGLE_CLIENT_ID": "client-id",
+            "GEMINI_MCP_GOOGLE_CLIENT_SECRET": "client-secret",
+            "GEMINI_MCP_ALLOWED_GOOGLE_EMAILS": "owner@example.com",
+            "GEMINI_MCP_JWT_SIGNING_KEY": "s" * 48,
+        })
+        result = subprocess.run(
+            [sys.executable, "-c", "import server"],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_google_oauth_provider_uses_pkce_and_google_redirect_allowlist(self):
         env = {
             "GEMINI_MCP_PUBLIC_BASE_URL": "https://mcp.example.com",
