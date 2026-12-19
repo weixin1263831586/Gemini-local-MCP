@@ -113,6 +113,35 @@ class WorkspaceSecurityTests(unittest.TestCase):
                 self.assertEqual(server._validate_pytest_selectors(["tests/test_sample.py::test_ok"]), ["tests/test_sample.py::test_ok"])
 
 
+    def test_workspace_audit_returns_staged_unstaged_and_untracked_separately(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            tracked = root / "tracked.txt"
+            tracked.write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Security Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "baseline"], cwd=root, check=True)
+            tracked.write_text("staged change\\n", encoding="utf-8")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+            tracked.write_text("unstaged change\\n", encoding="utf-8")
+            (root / "new-asset.md").write_text("untracked asset\\n", encoding="utf-8")
+            with patch.object(server, "WORKSPACE", root):
+                result = server.workspace_audit.fn(
+                    include_diffs=True,
+                    include_untracked=True,
+                    reference_queries=[],
+                    max_diff_chars=20000,
+                )
+            self.assertIn("staged change", result["staged_diff"])
+            self.assertNotIn("unstaged change", result["staged_diff"])
+            self.assertIn("unstaged change", result["unstaged_diff"])
+            self.assertIn("new-asset.md", result["untracked_files"])
+            self.assertTrue(result["read_only"])
+
+
 class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_google_verifier_accepts_only_verified_allowlisted_email(self):
         from types import SimpleNamespace
