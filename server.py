@@ -613,18 +613,15 @@ def workspace_review_manifest(max_files: int = 500) -> dict[str, Any]:
             if relative.is_absolute() or _is_sensitive(relative):
                 sensitive_skipped += 1
                 continue
-            try:
-                target = _require_accessible(raw)
-            except FileNotFoundError:
-                if raw in deleted:
-                    entries.append({
-                        "path": relative.as_posix(), "staged": raw in staged,
-                        "unstaged": raw in unstaged, "untracked": raw in untracked,
-                        "deleted": True, "size_bytes": None, "mtime_ns": None,
-                        "sha256": None, "hash_omitted": False,
-                    })
-                    continue
-                raise
+            target = _require_accessible(raw)
+            if raw in deleted and not target.exists():
+                entries.append({
+                    "path": relative.as_posix(), "staged": raw in staged,
+                    "unstaged": raw in unstaged, "untracked": raw in untracked,
+                    "deleted": True, "size_bytes": None, "mtime_ns": None,
+                    "sha256": None, "hash_omitted": False,
+                })
+                continue
             parent_fd, name = _open_parent_directory(raw)
             try:
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
