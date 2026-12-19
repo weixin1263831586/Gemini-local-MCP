@@ -451,4 +451,7 @@ if KKAGENT_ENABLED:
     register_kkagent_tools(mcp, workspace=WORKSPACE)
 
 if __name__ == "__main__":
+    print(f"Starting {APP_NAME}: auth_mode={AUTH_MODE}, endpoint=http://127.0.0.1:{PORT}/mcp", flush=True)
+    if AUTH_MODE == "static":
+        print("WARNING: static bearer authentication does not expose OAuth discovery and cannot be used by Gemini custom MCP connections. Run bash ./configure-gemini-oauth.sh, then restart.", flush=True)
     mcp.run(transport="http", host="127.0.0.1", port=PORT, path="/mcp")
