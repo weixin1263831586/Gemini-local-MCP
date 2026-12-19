@@ -52,15 +52,18 @@ Gemini Web custom MCP connections should use `google_oauth`. Static mode is not 
 
 - The MCP server binds only to `127.0.0.1`; ngrok forwards to that loopback listener. Do not bind the MCP server to `0.0.0.0` or expose port 8001 directly.
 - OAuth access is limited to verified accounts listed in `GEMINI_MCP_ALLOWED_GOOGLE_EMAILS`.
-- `write_file` requires a separate `GEMINI_MCP_CONFIRM_TOKEN`. Leave it empty to disable writes.
+- `write_file` requires a separate `GEMINI_MCP_CONFIRM_TOKEN`. Existing-file replacements also require the SHA-256 observed during review; stale writes are rejected.
+- Checks that execute project code (`pytest`, `pytest_collect`, `cargo_test`, `npm_test`) require a distinct `GEMINI_MCP_EXEC_CONFIRM_TOKEN`. Leave it empty to disable those checks.
 - Workspace paths are relative only. Traversal, symlink components, sensitive files and generated directories are blocked.
 - No arbitrary shell tool is exposed. `run_check` accepts only a fixed command catalog; pytest accepts relative test selectors, not arbitrary flags.
-- kkagent integration is disabled unless explicitly enabled.
+- kkagent integration is disabled unless explicitly enabled. When enabled, its remote service is a separate execution trust boundary and must be configured with its own least-privilege policy.
 - This is a single-user development gateway, not a multi-tenant security boundary. Prefer a dedicated OS account and dedicated Git worktree.
 
 ## MCP tools
 
-Read-only tools include `workspace_info`, `list_files`, `read_file`, `search_text`, `git_status`, and `git_diff`. Controlled execution uses `run_check`. `write_file` is separately gated by a local confirmation token.
+Read-only tools include `workspace_info`, `list_files`, `read_file`, `search_text`, `git_status`, `git_diff`, `workspace_audit`, and `workspace_review_manifest`. The audit returns a best-effort before/after fingerprint, exact diff truncation metadata, untracked-path coverage and warnings; it is not an atomic filesystem snapshot. The review manifest inventories staged, unstaged and untracked files with bounded metadata and SHA-256 values, but does not replace reading and reviewing the source itself.
+
+Controlled execution uses `run_check`. Project-code execution checks require the separate execution token; static inspection checks do not. `write_file` is separately gated and uses compare-and-swap for existing files: first read the target, calculate its SHA-256, then pass it as `expected_sha256`. For a new file, omit the expected hash or pass `missing`. A stale hash is rejected.
 
 ## Validation
 
@@ -98,3 +101,14 @@ Only inspect information. Do not modify, stage, commit, or delete anything.
 ```
 
 The tool does not grant permissions or bypass the Gemini client's approval controls. The user still decides whether to allow it once or always. It does not invoke write tools or arbitrary shell commands.
+
+
+## Review and repair workflow
+
+For a defensible review, call `workspace_review_manifest` first and inspect every returned changed file. Then call `workspace_audit` to obtain staged/unstaged diffs and reference searches. Treat `snapshot_consistent=false`, any truncation flag, skipped sensitive paths, inaccessible files, or manifest truncation as explicit coverage gaps. Re-run the audit if the workspace changes while it is being inspected.
+
+For a repair, read the complete target file section and capture its current SHA-256 before proposing a replacement. The local write confirmation and expected hash are both required for replacing an existing file. Re-run the relevant review and checks after writing. Do not infer that a write or test succeeded from a model-generated plan; rely on the returned tool result and exit code.
+
+## Execution and task boundaries
+
+The MCP gateway does not claim an atomic snapshot or a full agent runtime. It exposes bounded inspection, a structured review inventory, guarded file writes, and a fixed check catalog. The optional kkagent bridge delegates to a separately configured service; its approval, task persistence, cancellation and execution guarantees are owned by that service and must be verified independently. Keep it disabled unless that separate trust boundary has been reviewed.
