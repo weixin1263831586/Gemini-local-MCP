@@ -20,6 +20,7 @@ WORKSPACE = Path(os.environ.get("GEMINI_MCP_WORKSPACE", ".")).expanduser().resol
 AUTH_MODE = os.environ.get("GEMINI_MCP_AUTH_MODE", "static").strip().lower()
 AUTH_TOKEN = os.environ.get("GEMINI_MCP_AUTH_TOKEN", "").strip()
 CONFIRM_TOKEN = os.environ.get("GEMINI_MCP_CONFIRM_TOKEN", "").strip()
+EXEC_CONFIRM_TOKEN = os.environ.get("GEMINI_MCP_EXEC_CONFIRM_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8001"))
 
 def _positive_int(name: str, default: int, maximum: int) -> int:
@@ -250,6 +251,12 @@ def _require_write_confirmation(token: str) -> None:
     if not CONFIRM_TOKEN: raise PermissionError("Writes are disabled; configure GEMINI_MCP_CONFIRM_TOKEN.")
     if not token or not hmac.compare_digest(token, CONFIRM_TOKEN):
         raise PermissionError("Write denied: confirmation token is missing or invalid.")
+
+def _require_execution_confirmation(token: str) -> None:
+    if not EXEC_CONFIRM_TOKEN:
+        raise PermissionError("Code-executing checks are disabled; configure GEMINI_MCP_EXEC_CONFIRM_TOKEN.")
+    if not token or not hmac.compare_digest(token, EXEC_CONFIRM_TOKEN):
+        raise PermissionError("Execution denied: confirmation token is missing or invalid.")
 
 def _run_git(args: list[str], max_output: int = 80000) -> str:
     if not (WORKSPACE / ".git").exists(): raise RuntimeError("Configured workspace is not a Git repository.")
@@ -708,9 +715,15 @@ def _validate_pytest_selectors(extra_args: list[str]) -> list[str]:
     return result
 
 @mcp.tool()
-def run_check(check_name: str, extra_args: list[str] | None = None) -> dict[str, Any]:
-    """Run one fixed check. Pytest accepts only relative file/node selectors, never flags."""
+def run_check(
+    check_name: str,
+    extra_args: list[str] | None = None,
+    execution_confirmation_token: str = "",
+) -> dict[str, Any]:
+    """Run one fixed check; checks that execute project code require a separate local token."""
     if check_name not in CHECKS: raise ValueError(f"Unknown check. Allowed: {', '.join(sorted(CHECKS))}")
+    if check_name in {"pytest", "pytest_collect", "cargo_test", "npm_test"}:
+        _require_execution_confirmation(execution_confirmation_token)
     args = extra_args or []
     if not isinstance(args, list): raise ValueError("extra_args must be a list.")
     if check_name in {"pytest", "pytest_collect"}: args = _validate_pytest_selectors(args)
