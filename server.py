@@ -764,7 +764,14 @@ def write_file(
             pass
         os.close(parent_fd)
 
-    return {"written": True, "path": Path(path).as_posix(), "bytes": len(encoded)}
+    return {
+        "operation_id": uuid.uuid4().hex,
+        "written": True,
+        "path": Path(path).as_posix(),
+        "bytes": len(encoded),
+        "previous_sha256": initial_digest,
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }
 
 _PYTEST_SELECTOR = re.compile(r"^[A-Za-z0-9_./:-]+$")
 def _validate_pytest_selectors(extra_args: list[str]) -> list[str]:
