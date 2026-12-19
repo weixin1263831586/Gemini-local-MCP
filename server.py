@@ -689,7 +689,7 @@ def write_file(
     confirmation_token: str,
     expected_sha256: str = "",
 ) -> dict[str, Any]:
-    """Atomically create/replace one UTF-8 file with compare-and-swap protection."""
+    """Atomically create/replace one UTF-8 file with an optimistic SHA-256 stale-write check."""
     _require_write_confirmation(confirmation_token)
     _require_accessible(path)
     if Path(path).name in ("", ".", ".."):
@@ -751,7 +751,7 @@ def write_file(
                 pass
             raise
 
-        # Compare-and-swap immediately before rename to prevent lost updates.
+        # Optimistic SHA-256 precondition immediately before rename to prevent lost updates.
         latest_digest, _ = current_digest()
         if latest_digest != initial_digest:
             raise RuntimeError("Target changed while the write was being prepared; refusing to overwrite it.")
