@@ -1,2 +1,2 @@
-fastmcp>=2.12,<3
+fastmcp==2.14.7
 python-dotenv>=1.0,<2

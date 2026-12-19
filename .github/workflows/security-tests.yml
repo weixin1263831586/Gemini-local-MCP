@@ -1,0 +1,35 @@
+name: Security tests
+on:
+  push:
+    branches:
+      - main
+      - fix/**
+      - feature/**
+  pull_request:
+    branches:
+      - main
+      - fix/**
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+      - name: Compile Python sources
+        run: python -m compileall -q server.py diagnose.py tests
+      - name: Validate launcher scripts
+        run: bash -n start.sh start-tunnel.sh start-all.sh stop.sh
+      - name: Run security tests
+        env:
+          GEMINI_MCP_AUTH_TOKEN: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          GEMINI_MCP_CONFIRM_TOKEN: fedcba9876543210fedcba9876543210
+          GEMINI_MCP_WORKSPACE: ${{ github.workspace }}
+        run: python -m unittest discover -s tests -v
