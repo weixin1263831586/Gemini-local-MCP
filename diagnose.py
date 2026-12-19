@@ -27,7 +27,7 @@ def read_env_file() -> dict[str, str]:
         if not match or match.group(1).startswith("#"):
             continue
         value = match.group(2).strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\\\"'":
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         values[match.group(1)] = value
     return values
@@ -81,7 +81,7 @@ def main() -> int:
     elif mode == "static":
         print("[INFO] OAuth discovery checks skipped: static mode is not for Gemini Web custom MCP.")
 
-    if not args.local_only:
+    if not args.local_only and mode == "google_oauth":
         public_origin = os.environ.get("GEMINI_MCP_PUBLIC_BASE_URL", env.get("GEMINI_MCP_PUBLIC_BASE_URL", "")).strip().rstrip("/")
         if not public_origin:
             try:
@@ -105,7 +105,7 @@ def main() -> int:
         else:
             results.append(report("ngrok public origin", False, "not found; start ngrok or set GEMINI_MCP_PUBLIC_BASE_URL"))
 
-    failed = sum(not item for item in results)
+    elif not args.local_only and mode == "static":\n        print("[INFO] Public OAuth checks skipped: static mode is not for Gemini Web custom MCP.")\n\n    failed = sum(not item for item in results)
     print(f"\\nSummary: {len(results) - failed}/{len(results)} checks passed.")
     return 1 if failed else 0
 
