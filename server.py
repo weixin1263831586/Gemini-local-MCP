@@ -456,6 +456,14 @@ def workspace_audit(
             head_proc.stdout.decode("ascii", "replace").strip()
             if head_proc.returncode == 0 else "UNBORN"
         )
+        branch_proc = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=WORKSPACE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False,
+        )
+        branch_name = (
+            branch_proc.stdout.decode("utf-8", "replace").strip()
+            if branch_proc.returncode == 0 else "DETACHED"
+        )
         status_raw = git_bytes(
             ["status", "--porcelain=v1", "-z", "--untracked-files=all"], limit=8 * 1024 * 1024
         )
@@ -490,6 +498,7 @@ def workspace_audit(
                 skipped_unavailable += 1
         payload = {
             "head": head,
+            "branch": branch_name,
             "status_sha256": hashlib.sha256(status_raw).hexdigest(),
             "changed_entries": len(status_entries),
             "untracked_status_entries": untracked_status_count,
@@ -502,6 +511,7 @@ def workspace_audit(
         ).hexdigest()
         return {
             "head": head,
+            "branch": branch_name,
             "fingerprint": fingerprint,
             "status_sha256": payload["status_sha256"],
             "status_summary": {
@@ -536,6 +546,8 @@ def workspace_audit(
         "finished_at_unix": finished_at,
         "duration_ms": round((finished_at - started_at) * 1000),
         "workspace": str(WORKSPACE),
+        "branch_before": before["branch"],
+        "branch_after": after["branch"],
         "head_before": before["head"],
         "head_after": after["head"],
         "snapshot_fingerprint_before": before["fingerprint"],
