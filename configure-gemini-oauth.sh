@@ -30,8 +30,25 @@ read -r -s -p "Google OAuth Web Client Secret: " GOOGLE_CLIENT_SECRET
 echo
 read -r -p "Allowed Google account email(s), comma-separated: " ALLOWED_EMAILS
 
-if [[ "$PUBLIC_URL" != https://* || "$PUBLIC_URL" == */ || "$PUBLIC_URL" == *\?* || "$PUBLIC_URL" == *\#* ]]; then
-  echo "PUBLIC_URL must be an HTTPS origin without a trailing slash, path, query, or fragment." >&2
+if ! python3 - "$PUBLIC_URL" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+value = sys.argv[1]
+parsed = urlsplit(value)
+if (
+    parsed.scheme != "https"
+    or not parsed.hostname
+    or parsed.username
+    or parsed.password
+    or parsed.path not in ("", "/")
+    or parsed.query
+    or parsed.fragment
+):
+    raise SystemExit(1)
+PY
+then
+  echo "PUBLIC_URL must be an HTTPS origin without credentials, path, query, or fragment." >&2
   exit 1
 fi
 if [[ -z "$GOOGLE_CLIENT_ID" || -z "$GOOGLE_CLIENT_SECRET" || -z "$ALLOWED_EMAILS" ]]; then
@@ -43,25 +60,32 @@ JWT_SIGNING_KEY="$(openssl rand -hex 32)"
 BACKUP="$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
 cp -p "$ENV_FILE" "$BACKUP"
 
-python3 - "$ENV_FILE" "$PUBLIC_URL" "$GOOGLE_CLIENT_ID" "$GOOGLE_CLIENT_SECRET" "$ALLOWED_EMAILS" "$JWT_SIGNING_KEY" <<'PY'
+export GEMINI_OAUTH_PUBLIC_URL="$PUBLIC_URL"
+export GEMINI_OAUTH_CLIENT_ID="$GOOGLE_CLIENT_ID"
+export GEMINI_OAUTH_CLIENT_SECRET="$GOOGLE_CLIENT_SECRET"
+export GEMINI_OAUTH_ALLOWED_EMAILS="$ALLOWED_EMAILS"
+export GEMINI_OAUTH_SIGNING_KEY="$JWT_SIGNING_KEY"
+
+python3 - "$ENV_FILE" <<'PY'
+import os
 import sys
 from dotenv import set_key
 
-path, public_url, client_id, client_secret, emails, signing_key = sys.argv[1:]
+path = sys.argv[1]
 values = {
     "GEMINI_MCP_AUTH_MODE": "google_oauth",
-    "GEMINI_MCP_PUBLIC_BASE_URL": public_url,
-    "GEMINI_MCP_GOOGLE_CLIENT_ID": client_id,
-    "GEMINI_MCP_GOOGLE_CLIENT_SECRET": client_secret,
-    "GEMINI_MCP_ALLOWED_GOOGLE_EMAILS": emails,
-    "GEMINI_MCP_JWT_SIGNING_KEY": signing_key,
+    "GEMINI_MCP_PUBLIC_BASE_URL": os.environ["GEMINI_OAUTH_PUBLIC_URL"],
+    "GEMINI_MCP_GOOGLE_CLIENT_ID": os.environ["GEMINI_OAUTH_CLIENT_ID"],
+    "GEMINI_MCP_GOOGLE_CLIENT_SECRET": os.environ["GEMINI_OAUTH_CLIENT_SECRET"],
+    "GEMINI_MCP_ALLOWED_GOOGLE_EMAILS": os.environ["GEMINI_OAUTH_ALLOWED_EMAILS"],
+    "GEMINI_MCP_JWT_SIGNING_KEY": os.environ["GEMINI_OAUTH_SIGNING_KEY"],
 }
 for key, value in values.items():
     set_key(path, key, value, quote_mode="always")
 PY
 
 chmod 600 "$ENV_FILE"
-unset GOOGLE_CLIENT_SECRET JWT_SIGNING_KEY
+unset GOOGLE_CLIENT_SECRET JWT_SIGNING_KEY GEMINI_OAUTH_CLIENT_SECRET
 
 echo
 echo "OAuth configuration written to .env (permissions: 600)."
