@@ -1,5 +1,5 @@
 from __future__ import annotations
-import fnmatch, hmac, os, re, secrets, shlex, stat, subprocess
+import fnmatch, hashlib, hmac, json, os, re, secrets, shlex, stat, subprocess, time, uuid
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
@@ -371,11 +371,10 @@ def workspace_audit(
     reference_queries: list[str] | None = None,
     max_diff_chars: int = 60000,
 ) -> dict[str, Any]:
-    """Run a single bounded, read-only Git workspace audit.
+    """Return a bounded audit with before/after consistency evidence.
 
-    Returns status, staged and unstaged diffs separately, untracked paths, and
-    optional source-reference searches. This combines common inspection steps
-    so an MCP client can request one explicit read-only permission.
+    The fingerprint is a best-effort consistency check, not an atomic filesystem
+    snapshot. A mismatch means the result must be treated as mixed-state evidence.
     """
     if not isinstance(include_diffs, bool) or not isinstance(include_untracked, bool):
         raise ValueError("include_diffs and include_untracked must be booleans.")
@@ -389,41 +388,146 @@ def workspace_audit(
         if not isinstance(query, str) or not query.strip() or len(query) > 200:
             raise ValueError("Each reference query must contain 1-200 characters.")
 
-    result: dict[str, Any] = {
-        "workspace": str(WORKSPACE),
-        "status": git_status(),
-        "staged_diff": "",
-        "unstaged_diff": "",
-        "untracked_files": [],
-        "reference_searches": [],
-        "read_only": True,
-    }
-    if include_diffs:
-        result["staged_diff"] = git_diff(staged=True)[:max_diff_chars]
-        result["unstaged_diff"] = git_diff(staged=False)[:max_diff_chars]
-        result["diffs_truncated"] = (
-            len(result["staged_diff"]) >= max_diff_chars
-            or len(result["unstaged_diff"]) >= max_diff_chars
+    def git_bytes(args: list[str], *, limit: int = 16 * 1024 * 1024) -> bytes:
+        proc = subprocess.run(
+            ["git", *args], cwd=WORKSPACE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=30, check=False,
         )
-    if include_untracked:
-        raw_paths = _run_git(["ls-files", "--others", "--exclude-standard"], max_output=120000)
-        paths = []
-        for raw_path in raw_paths.splitlines():
-            try:
-                relative = Path(raw_path)
-                if relative.is_absolute() or _is_sensitive(relative):
-                    continue
-                _require_accessible(raw_path)
-                paths.append(relative.as_posix())
-            except (ValueError, PermissionError):
+        if proc.returncode:
+            message = (proc.stderr or proc.stdout).decode("utf-8", "replace")
+            raise RuntimeError((message or "git command failed").strip()[:4000])
+        if len(proc.stdout) > limit:
+            raise RuntimeError(f"Git audit input exceeded the {limit}-byte safety limit.")
+        return proc.stdout
+
+    sensitive_specs = _git_sensitive_pathspecs()
+
+    def capture_diff(staged: bool) -> dict[str, Any]:
+        args = ["diff", "--no-ext-diff", "--no-renames", "--binary"]
+        if staged:
+            args.append("--cached")
+        args += ["--", *sensitive_specs]
+        raw = git_bytes(args, limit=32 * 1024 * 1024)
+        decoded = raw.decode("utf-8", "replace")
+        return {
+            "content": decoded[:max_diff_chars],
+            "bytes_total": len(raw),
+            "chars_total": len(decoded),
+            "bytes_returned": len(decoded[:max_diff_chars].encode("utf-8")),
+            "chars_returned": min(len(decoded), max_diff_chars),
+            "truncated": len(decoded) > max_diff_chars,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    def snapshot() -> dict[str, Any]:
+        head = git_bytes(["rev-parse", "HEAD"], limit=4096).decode("ascii", "replace").strip()
+        status_raw = git_bytes(
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all"], limit=8 * 1024 * 1024
+        )
+        staged_raw = git_bytes(["diff", "--cached", "--no-ext-diff", "--no-renames", "--binary", "--", *sensitive_specs], limit=32 * 1024 * 1024)
+        unstaged_raw = git_bytes(["diff", "--no-ext-diff", "--no-renames", "--binary", "--", *sensitive_specs], limit=32 * 1024 * 1024)
+        untracked_raw = git_bytes(
+            ["ls-files", "--others", "--exclude-standard", "-z"], limit=8 * 1024 * 1024
+        )
+        visible = []
+        skipped_sensitive = 0
+        skipped_unavailable = 0
+        metadata = []
+        for raw_path in untracked_raw.split(b"\\0"):
+            if not raw_path:
                 continue
-        result["untracked_files"] = paths
-        result["untracked_count"] = len(paths)
+            path_text = raw_path.decode("utf-8", "surrogateescape")
+            relative = Path(path_text)
+            try:
+                if relative.is_absolute() or _is_sensitive(relative):
+                    skipped_sensitive += 1
+                    continue
+                target = _require_accessible(path_text)
+                info = target.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    skipped_unavailable += 1
+                    continue
+                visible.append(relative.as_posix())
+                metadata.append((relative.as_posix(), info.st_size, info.st_mtime_ns, info.st_ino))
+            except (OSError, ValueError, PermissionError):
+                skipped_unavailable += 1
+        payload = {
+            "head": head,
+            "status_sha256": hashlib.sha256(status_raw).hexdigest(),
+            "staged_sha256": hashlib.sha256(staged_raw).hexdigest(),
+            "unstaged_sha256": hashlib.sha256(unstaged_raw).hexdigest(),
+            "untracked_metadata": metadata,
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return {
+            "head": head,
+            "fingerprint": fingerprint,
+            "status_sha256": payload["status_sha256"],
+            "untracked_files": visible,
+            "untracked_count": len(visible),
+            "untracked_sensitive_skipped": skipped_sensitive,
+            "untracked_unavailable_skipped": skipped_unavailable,
+        }
+
+    audit_id = uuid.uuid4().hex
+    started_at = time.time()
+    before = snapshot()
+    staged = capture_diff(True) if include_diffs else None
+    unstaged = capture_diff(False) if include_diffs else None
+    searches = []
     for query in queries:
-        result["reference_searches"].append({
+        searches.append({
             "query": query,
             "result": search_text(query=query, limit=MAX_SEARCH_MATCHES),
         })
+    after = snapshot()
+    finished_at = time.time()
+    consistent = before["fingerprint"] == after["fingerprint"]
+
+    result: dict[str, Any] = {
+        "schema_version": 2,
+        "audit_id": audit_id,
+        "started_at_unix": started_at,
+        "finished_at_unix": finished_at,
+        "duration_ms": round((finished_at - started_at) * 1000),
+        "workspace": str(WORKSPACE),
+        "head_before": before["head"],
+        "head_after": after["head"],
+        "snapshot_fingerprint_before": before["fingerprint"],
+        "snapshot_fingerprint_after": after["fingerprint"],
+        "snapshot_consistent": consistent,
+        "consistency_guarantee": "best_effort_before_after_fingerprint_not_atomic",
+        "status": git_status(),
+        "untracked_files": before["untracked_files"][:2000] if include_untracked else [],
+        "untracked_count": before["untracked_count"] if include_untracked else 0,
+        "untracked_returned_count": min(before["untracked_count"], 2000) if include_untracked else 0,
+        "untracked_truncated": bool(include_untracked and before["untracked_count"] > 2000),
+        "untracked_sensitive_skipped": before["untracked_sensitive_skipped"] if include_untracked else 0,
+        "untracked_unavailable_skipped": before["untracked_unavailable_skipped"] if include_untracked else 0,
+        "reference_searches": searches,
+        "read_only": True,
+        "coverage": {
+            "staged_diff": "included" if include_diffs else "not_requested",
+            "unstaged_diff": "included" if include_diffs else "not_requested",
+            "untracked_paths": "included" if include_untracked else "not_requested",
+            "reference_searches": "included" if queries else "not_requested",
+            "untracked_path_limit": 2000,
+            "git_capture_limit_bytes": 32 * 1024 * 1024,
+        },
+        "warnings": [] if consistent else [
+            "Workspace state changed during the audit; treat returned sections as mixed-state evidence and rerun."
+        ],
+    }
+    if include_diffs and staged is not None and unstaged is not None:
+        result["staged_diff"] = staged["content"]
+        result["unstaged_diff"] = unstaged["content"]
+        result["diff_metadata"] = {
+            "staged": {key: value for key, value in staged.items() if key != "content"},
+            "unstaged": {key: value for key, value in unstaged.items() if key != "content"},
+        }
+        result["diffs_truncated"] = staged["truncated"] or unstaged["truncated"]
     return result
 
 @mcp.tool()
