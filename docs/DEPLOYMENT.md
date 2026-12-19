@@ -51,10 +51,10 @@ https://ngrok.com/download
 Configure the agent token interactively on the host:
 
 ```bash
-ngrok config add-authtoken
+ngrok config add-authtoken <YOUR_NGROK_AUTHTOKEN>
 ```
 
-If your installed ngrok CLI requires the token as an argument, run `ngrok config add-authtoken <TOKEN>` in the private terminal. Never commit the token, put it in a shared script, or paste it into a chat.
+Replace the placeholder with your ngrok authtoken in the private terminal. Never commit the token, put it in a shared script, or paste it into a chat.
 
 Start ngrok once to confirm the agent can authenticate, then stop it before proceeding:
 
