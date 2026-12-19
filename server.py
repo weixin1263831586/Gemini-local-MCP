@@ -424,6 +424,8 @@ def workspace_audit(
         status_raw = git_bytes(
             ["status", "--porcelain=v1", "-z", "--untracked-files=all"], limit=8 * 1024 * 1024
         )
+        status_entries = [entry for entry in status_raw.split(b"\\0") if entry]
+        untracked_status_count = sum(1 for entry in status_entries if entry[:2] == b"??")
         staged_raw = git_bytes(["diff", "--cached", "--no-ext-diff", "--no-renames", "--binary", "--", *sensitive_specs], limit=32 * 1024 * 1024)
         unstaged_raw = git_bytes(["diff", "--no-ext-diff", "--no-renames", "--binary", "--", *sensitive_specs], limit=32 * 1024 * 1024)
         untracked_raw = git_bytes(
@@ -454,6 +456,8 @@ def workspace_audit(
         payload = {
             "head": head,
             "status_sha256": hashlib.sha256(status_raw).hexdigest(),
+            "changed_entries": len(status_entries),
+            "untracked_status_entries": untracked_status_count,
             "staged_sha256": hashlib.sha256(staged_raw).hexdigest(),
             "unstaged_sha256": hashlib.sha256(unstaged_raw).hexdigest(),
             "untracked_metadata": metadata,
@@ -465,6 +469,10 @@ def workspace_audit(
             "head": head,
             "fingerprint": fingerprint,
             "status_sha256": payload["status_sha256"],
+            "status_summary": {
+                "changed_entries": payload["changed_entries"],
+                "untracked_entries": payload["untracked_status_entries"],
+            },
             "untracked_files": visible,
             "untracked_count": len(visible),
             "untracked_sensitive_skipped": skipped_sensitive,
@@ -499,7 +507,11 @@ def workspace_audit(
         "snapshot_fingerprint_after": after["fingerprint"],
         "snapshot_consistent": consistent,
         "consistency_guarantee": "best_effort_before_after_fingerprint_not_atomic",
-        "status": git_status(),
+        "status": (
+            f"HEAD {before['head']}\\n"
+            f"changed_entries: {before['status_summary']['changed_entries']}\\n"
+            f"untracked_entries: {before['status_summary']['untracked_entries']}"
+        ),
         "untracked_files": before["untracked_files"][:2000] if include_untracked else [],
         "untracked_count": before["untracked_count"] if include_untracked else 0,
         "untracked_returned_count": min(before["untracked_count"], 2000) if include_untracked else 0,
