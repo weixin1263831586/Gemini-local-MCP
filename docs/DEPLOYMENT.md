@@ -249,7 +249,7 @@ Acceptance criteria:
 - The returned branch and dirty-file list match the real Git worktree.
 - No write, staging, checkout, reset or cleanup operation occurs.
 
-Next, validate `list_files`, `read_file`, `search_text`, and both staged and unstaged `git_diff`. Only enable write capability after the read-only workflow is trusted.
+Next, validate `list_files`, `read_file`, `search_text`, and both staged and unstaged `git_diff`. For a consolidated review that reduces repeated Gemini permission prompts, use `workspace_audit` with explicit `include_diffs`, `include_untracked`, `reference_queries`, and `max_diff_chars` arguments. It is read-only and does not bypass client-side authorization. Only enable write capability after the read-only workflow is trusted.
 
 ## 11. Update and redeploy
 
