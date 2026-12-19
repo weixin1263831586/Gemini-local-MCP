@@ -52,7 +52,7 @@ Gemini Web custom MCP connections should use `google_oauth`. Static mode is not 
 
 - The MCP server binds only to `127.0.0.1`; ngrok forwards to that loopback listener. Do not bind the MCP server to `0.0.0.0` or expose port 8001 directly.
 - OAuth access is limited to verified accounts listed in `GEMINI_MCP_ALLOWED_GOOGLE_EMAILS`.
-- `write_file` requires a separate `GEMINI_MCP_CONFIRM_TOKEN`. Existing-file replacements also require the SHA-256 observed during review; stale writes are rejected.
+- `write_file` requires a separate `GEMINI_MCP_CONFIRM_TOKEN`. Existing-file replacements also require the SHA-256 observed during review; stale writes detected by the pre-write and immediate pre-replace checks are rejected; this is not an atomic lock against external writers.
 - Checks that execute project code (`pytest`, `pytest_collect`, `cargo_test`, `npm_test`) require a distinct `GEMINI_MCP_EXEC_CONFIRM_TOKEN`. Leave it empty to disable those checks.
 - Workspace paths are relative only. Traversal, symlink components, sensitive files and generated directories are blocked.
 - No arbitrary shell tool is exposed. `run_check` accepts only a fixed command catalog; pytest accepts relative test selectors, not arbitrary flags.
@@ -63,7 +63,7 @@ Gemini Web custom MCP connections should use `google_oauth`. Static mode is not 
 
 Read-only tools include `workspace_info`, `list_files`, `read_file`, `search_text`, `git_status`, `git_diff`, `workspace_audit`, and `workspace_review_manifest`. The audit returns a best-effort before/after fingerprint, exact diff truncation metadata, untracked-path coverage and warnings; it is not an atomic filesystem snapshot. The review manifest inventories staged, unstaged and untracked files with bounded metadata and SHA-256 values, but does not replace reading and reviewing the source itself.
 
-Controlled execution uses `run_check`. Project-code execution checks require the separate execution token; static inspection checks do not. `write_file` is separately gated and uses compare-and-swap for existing files: first read the target, calculate its SHA-256, then pass it as `expected_sha256`. For a new file, omit the expected hash or pass `missing`. A stale hash is rejected.
+Controlled execution uses `run_check`. Project-code execution checks require the separate execution token; static inspection checks do not. `write_file` is separately gated and uses optimistic SHA-256 precondition for existing files: first read the target, calculate its SHA-256, then pass it as `expected_sha256`. For a new file, omit the expected hash or pass `missing`. A stale hash is rejected.
 
 ## Validation
 
