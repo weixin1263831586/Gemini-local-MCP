@@ -242,6 +242,37 @@ class WorkspaceSecurityTests(unittest.TestCase):
             server._require_execution_confirmation("execution-secret-0123456789abcdef")
 
 
+    def test_workspace_review_manifest_covers_staged_unstaged_and_untracked(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            tracked = root / "tracked.txt"
+            tracked.write_text("baseline\\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Security Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "baseline"], cwd=root, check=True)
+            tracked.write_text("staged\\n", encoding="utf-8")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+            tracked.write_text("unstaged\\n", encoding="utf-8")
+            (root / "new-file.txt").write_text("new\\n", encoding="utf-8")
+            with patch.object(server, "WORKSPACE", root):
+                result = server.workspace_review_manifest.fn()
+            by_path = {item["path"]: item for item in result["files"]}
+            self.assertTrue(by_path["tracked.txt"]["staged"])
+            self.assertTrue(by_path["tracked.txt"]["unstaged"])
+            self.assertTrue(by_path["new-file.txt"]["untracked"])
+            self.assertEqual(by_path["new-file.txt"]["sha256"], __import__("hashlib").sha256(b"new\\n").hexdigest())
+            self.assertTrue(result["read_only"])
+            self.assertFalse(result["truncated"])
+
+    def test_run_check_requires_execution_token_before_running_project_tests(self):
+        with patch.object(server, "EXEC_CONFIRM_TOKEN", ""):
+            with self.assertRaises(PermissionError):
+                server.run_check.fn("pytest", [])
+
+
 class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_google_verifier_accepts_only_verified_allowlisted_email(self):
         from types import SimpleNamespace
