@@ -372,7 +372,7 @@ def git_status() -> str:
     )
     if raw.returncode:
         raise RuntimeError((raw.stderr or raw.stdout).decode("utf-8", "replace")[:4000])
-    entries = [entry for entry in raw.stdout.split(b"\\0") if entry]
+    entries = [entry for entry in raw.stdout.split(b"\\x00") if entry]
     branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], max_output=4096).strip()
     untracked = sum(1 for entry in entries if entry[:2] == b"??")
     return (
@@ -448,11 +448,18 @@ def workspace_audit(
         }
 
     def snapshot() -> dict[str, Any]:
-        head = git_bytes(["rev-parse", "HEAD"], limit=4096).decode("ascii", "replace").strip()
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=WORKSPACE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False,
+        )
+        head = (
+            head_proc.stdout.decode("ascii", "replace").strip()
+            if head_proc.returncode == 0 else "UNBORN"
+        )
         status_raw = git_bytes(
             ["status", "--porcelain=v1", "-z", "--untracked-files=all"], limit=8 * 1024 * 1024
         )
-        status_entries = [entry for entry in status_raw.split(b"\\0") if entry]
+        status_entries = [entry for entry in status_raw.split(b"\\x00") if entry]
         untracked_status_count = sum(1 for entry in status_entries if entry[:2] == b"??")
         staged_raw = git_bytes(["diff", "--cached", "--no-ext-diff", "--no-renames", "--binary", "--", *sensitive_specs], limit=32 * 1024 * 1024)
         unstaged_raw = git_bytes(["diff", "--no-ext-diff", "--no-renames", "--binary", "--", *sensitive_specs], limit=32 * 1024 * 1024)
@@ -463,7 +470,7 @@ def workspace_audit(
         skipped_sensitive = 0
         skipped_unavailable = 0
         metadata = []
-        for raw_path in untracked_raw.split(b"\\0"):
+        for raw_path in untracked_raw.split(b"\\x00"):
             if not raw_path:
                 continue
             path_text = raw_path.decode("utf-8", "surrogateescape")
@@ -593,7 +600,7 @@ def workspace_review_manifest(max_files: int = 500) -> dict[str, Any]:
             raise RuntimeError("Review manifest input exceeded the 8 MiB safety limit.")
         return [
             item.decode("utf-8", "surrogateescape")
-            for item in proc.stdout.split(b"\\0") if item
+            for item in proc.stdout.split(b"\\x00") if item
         ]
 
     specs = _git_sensitive_pathspecs()
