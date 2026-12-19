@@ -258,6 +258,8 @@ The audit returns `schema_version=2`, an `audit_id`, HEAD and before/after finge
 
 For an existing-file replacement, first inspect the file and pass the exact SHA-256 as `expected_sha256` to `write_file`; stale writes are rejected. New files may omit the expected hash. Code-executing checks require the separate execution token. These gates do not bypass Gemini's client-side tool approval. Only enable write or execution capability after the read-only workflow is trusted.
 
+Each `run_check` response includes an `execution_id`, start/end timestamps, duration, exact command, exit code, pass/fail result and bounded output. Each successful `write_file` response includes an `operation_id`, previous hash and resulting SHA-256. These are per-operation receipts; they are not a durable local task database. If kkagent is enabled, its delegate/progress/result/continue/cancel/list tools provide the long-running task lifecycle through the separate kkagent service. Verify that service's own approval mode, persistence and workspace isolation independently.
+
 ## 11. Update and redeploy
 
 Before updating, preserve the current `.env` and note the deployed branch and commit:
