@@ -21,7 +21,7 @@ For errors and recovery steps, see [Troubleshooting](docs/TROUBLESHOOTING.md).
    chmod 600 .env
    ```
 
-3. Configure the ngrok Agent token locally with `ngrok config add-authtoken`.
+3. Configure the ngrok Agent token locally with `ngrok config add-authtoken <YOUR_NGROK_AUTHTOKEN>`.
 4. Configure Google OAuth for Gemini Web:
 
    ```bash
