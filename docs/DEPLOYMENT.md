@@ -98,9 +98,12 @@ GEMINI_MCP_WORKSPACE=/home/your-user/path/to/your-git-worktree
 PORT=8001
 GEMINI_MCP_AUTH_MODE=google_oauth
 GEMINI_MCP_CONFIRM_TOKEN=
+GEMINI_MCP_EXEC_CONFIRM_TOKEN=
 ```
 
 Keep `GEMINI_MCP_CONFIRM_TOKEN` empty for a read-only deployment. If controlled file writing is later required, generate a separate token and configure it locally. It must not equal any other authentication secret.
+
+Keep `GEMINI_MCP_EXEC_CONFIRM_TOKEN` empty unless there is a reviewed need to run project code. If enabled, generate a separate 32-byte token with `openssl rand -hex 32`; it must differ from the HTTP and write-confirmation tokens. This token is required for pytest (including collection), cargo test and npm test. Static inspection commands do not require it.
 
 The server binds to loopback only. Do not change the host to `0.0.0.0`.
 
@@ -249,7 +252,11 @@ Acceptance criteria:
 - The returned branch and dirty-file list match the real Git worktree.
 - No write, staging, checkout, reset or cleanup operation occurs.
 
-Next, validate `list_files`, `read_file`, `search_text`, and both staged and unstaged `git_diff`. For a consolidated review that reduces repeated Gemini permission prompts, use `workspace_audit` with explicit `include_diffs`, `include_untracked`, `reference_queries`, and `max_diff_chars` arguments. It is read-only and does not bypass client-side authorization. Only enable write capability after the read-only workflow is trusted.
+Next, validate `list_files`, `read_file`, `search_text`, and both staged and unstaged `git_diff`. Start a code review with `workspace_review_manifest` so staged, unstaged and untracked changed files are inventoried separately. Then call `workspace_audit` with explicit `include_diffs`, `include_untracked`, `reference_queries`, and `max_diff_chars` arguments.
+
+The audit returns `schema_version=2`, an `audit_id`, HEAD and before/after fingerprints, diff byte/character counts, exact truncation flags, untracked coverage counts, and warnings. `snapshot_consistent=true` means the before/after fingerprints matched; it is a best-effort consistency check, not an atomic filesystem snapshot. A false value, truncation, skipped path, or manifest limit is a review coverage gap and requires follow-up. Sensitive path names are not returned in the audit status summary.
+
+For an existing-file replacement, first inspect the file and pass the exact SHA-256 as `expected_sha256` to `write_file`; stale writes are rejected. New files may omit the expected hash. Code-executing checks require the separate execution token. These gates do not bypass Gemini's client-side tool approval. Only enable write or execution capability after the read-only workflow is trusted.
 
 ## 11. Update and redeploy
 
@@ -270,6 +277,7 @@ git checkout fix/harden-gemini-local-mcp-20261218
 git pull --ff-only origin fix/harden-gemini-local-mcp-20261218
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+python -m compileall -q server.py diagnose.py tests
 python -m unittest discover -s tests -v
 python3 diagnose.py --local-only
 ./start-all.sh
