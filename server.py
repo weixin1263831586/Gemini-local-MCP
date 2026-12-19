@@ -365,8 +365,22 @@ def search_text(query: str, path: str = ".", glob: str = "*", case_insensitive: 
 
 @mcp.tool()
 def git_status() -> str:
-    """Return Git status. Read-only."""
-    return _run_git(["status", "--short", "--branch"])
+    """Return a path-redacted Git status summary. Use workspace_review_manifest for visible file names."""
+    raw = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=WORKSPACE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False,
+    )
+    if raw.returncode:
+        raise RuntimeError((raw.stderr or raw.stdout).decode("utf-8", "replace")[:4000])
+    entries = [entry for entry in raw.stdout.split(b"\\0") if entry]
+    branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], max_output=4096).strip()
+    untracked = sum(1 for entry in entries if entry[:2] == b"??")
+    return (
+        f"## {branch}\\n"
+        f"changed_entries: {len(entries)}\\n"
+        f"untracked_entries: {untracked}\\n"
+        "paths: redacted; call workspace_review_manifest for policy-filtered paths"
+    )
 
 @mcp.tool()
 def git_diff(staged: bool = False, path: str = "") -> str:
@@ -761,7 +775,15 @@ def run_check(
     if not isinstance(args, list): raise ValueError("extra_args must be a list.")
     if check_name in {"pytest", "pytest_collect"}: args = _validate_pytest_selectors(args)
     elif args: raise ValueError("Extra arguments are supported only as pytest selectors.")
+    if check_name == "git_status":
+        output = git_status()
+        return {
+            "check": check_name, "command": "git status --porcelain=v1 -z (path-redacted summary)",
+            "exit_code": 0, "passed": True, "stdout": output, "stderr": "",
+        }
     cmd = CHECKS[check_name] + args
+    if check_name in {"git_diff", "git_diff_cached"}:
+        cmd += _git_sensitive_pathspecs()
     try: proc = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=1800, check=False)
     except subprocess.TimeoutExpired as exc: raise TimeoutError(f"{check_name} exceeded 30 minutes.") from exc
     except FileNotFoundError as exc: raise RuntimeError(f"Required executable is missing: {cmd[0]}") from exc
