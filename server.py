@@ -52,10 +52,15 @@ CHECKS: dict[str, list[str]] = {
     "cargo_fmt_check": ["cargo", "fmt", "--all", "--", "--check"],
     "npm_test": ["npm", "test", "--", "--runInBand"],
 }
-if len(AUTH_TOKEN) < 32:
-    raise RuntimeError("GEMINI_MCP_AUTH_TOKEN is required (32+ chars); generate with openssl rand -hex 32.")
-if CONFIRM_TOKEN and hmac.compare_digest(CONFIRM_TOKEN, AUTH_TOKEN):
-    raise RuntimeError("HTTP auth and write-confirmation tokens must be different.")
+# Static bearer credentials are required only by static mode. Gemini Web uses
+# the OAuth proxy and must not depend on an unrelated static token being present.
+if AUTH_MODE == "static":
+    if len(AUTH_TOKEN) < 32:
+        raise RuntimeError("GEMINI_MCP_AUTH_TOKEN is required in static mode (32+ chars); generate with openssl rand -hex 32.")
+    if CONFIRM_TOKEN and hmac.compare_digest(CONFIRM_TOKEN, AUTH_TOKEN):
+        raise RuntimeError("HTTP auth and write-confirmation tokens must be different.")
+elif AUTH_MODE != "google_oauth":
+    raise RuntimeError("GEMINI_MCP_AUTH_MODE must be 'static' or 'google_oauth'.")
 if not WORKSPACE.is_dir(): raise RuntimeError(f"GEMINI_MCP_WORKSPACE is not a directory: {WORKSPACE}")
 if not 1 <= PORT <= 65535: raise RuntimeError("PORT must be between 1 and 65535.")
 
