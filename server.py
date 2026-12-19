@@ -365,6 +365,68 @@ def git_diff(staged: bool = False, path: str = "") -> str:
     return _run_git(cmd, max_output=120000)
 
 @mcp.tool()
+def workspace_audit(
+    include_diffs: bool = True,
+    include_untracked: bool = True,
+    reference_queries: list[str] | None = None,
+    max_diff_chars: int = 60000,
+) -> dict[str, Any]:
+    """Run a single bounded, read-only Git workspace audit.
+
+    Returns status, staged and unstaged diffs separately, untracked paths, and
+    optional source-reference searches. This combines common inspection steps
+    so an MCP client can request one explicit read-only permission.
+    """
+    if not isinstance(include_diffs, bool) or not isinstance(include_untracked, bool):
+        raise ValueError("include_diffs and include_untracked must be booleans.")
+    if not isinstance(max_diff_chars, int) or isinstance(max_diff_chars, bool):
+        raise ValueError("max_diff_chars must be an integer.")
+    max_diff_chars = max(10000, min(max_diff_chars, 120000))
+    queries = reference_queries or []
+    if not isinstance(queries, list) or len(queries) > 10:
+        raise ValueError("reference_queries must contain at most 10 strings.")
+    for query in queries:
+        if not isinstance(query, str) or not query.strip() or len(query) > 200:
+            raise ValueError("Each reference query must contain 1-200 characters.")
+
+    result: dict[str, Any] = {
+        "workspace": str(WORKSPACE),
+        "status": git_status(),
+        "staged_diff": "",
+        "unstaged_diff": "",
+        "untracked_files": [],
+        "reference_searches": [],
+        "read_only": True,
+    }
+    if include_diffs:
+        result["staged_diff"] = git_diff(staged=True)[:max_diff_chars]
+        result["unstaged_diff"] = git_diff(staged=False)[:max_diff_chars]
+        result["diffs_truncated"] = (
+            len(result["staged_diff"]) >= max_diff_chars
+            or len(result["unstaged_diff"]) >= max_diff_chars
+        )
+    if include_untracked:
+        raw_paths = _run_git(["ls-files", "--others", "--exclude-standard"], max_output=120000)
+        paths = []
+        for raw_path in raw_paths.splitlines():
+            try:
+                relative = Path(raw_path)
+                if relative.is_absolute() or _is_sensitive(relative):
+                    continue
+                _require_accessible(raw_path)
+                paths.append(relative.as_posix())
+            except (ValueError, PermissionError):
+                continue
+        result["untracked_files"] = paths
+        result["untracked_count"] = len(paths)
+    for query in queries:
+        result["reference_searches"].append({
+            "query": query,
+            "result": search_text(query=query, limit=MAX_SEARCH_MATCHES),
+        })
+    return result
+
+@mcp.tool()
 def write_file(path: str, content: str, confirmation_token: str) -> dict[str, Any]:
     """Atomically create/replace one UTF-8 file; requires separate local confirmation."""
     _require_write_confirmation(confirmation_token)
