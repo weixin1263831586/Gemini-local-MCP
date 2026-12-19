@@ -58,23 +58,46 @@ If the MCP server is already running in another terminal, the launcher refuses t
 
 You can still run `./start.sh` and `./start-tunnel.sh` separately for debugging. `start-tunnel.sh` now uses ngrok, not Cloudflare Quick Tunnel.
 
-## Gemini Apps OAuth setup
+## Gemini Web custom MCP OAuth setup
 
-For Gemini Apps Developer Mode, prefer `google_oauth` mode instead of trying to pass the static MCP bearer token as a Gemini OAuth credential.
+**Static bearer-token mode is not compatible with Gemini's custom MCP connection flow.** It intentionally returns 401 for unauthenticated requests and does not publish OAuth discovery metadata. Keep static mode for clients that explicitly support bearer-token headers; use `google_oauth` for Gemini.
+
+The existing FastMCP 2.14.7 `OAuthProxy` is the OAuth authorization server presented to Gemini. It provides OAuth discovery, Dynamic Client Registration (DCR), Authorization Code + PKCE, consent, token exchange, and refresh-token handling. Google is the upstream identity provider; the verified-email allowlist restricts who can authorize.
+
+### Configure
 
 1. Create a Google Cloud OAuth client of type **Web application**.
-2. Set the authorized redirect URI to `https://<your-assigned-ngrok-domain>/auth/callback`.
-3. Set `GEMINI_MCP_AUTH_MODE=google_oauth` and configure:
-   - `GEMINI_MCP_PUBLIC_BASE_URL`: stable HTTPS origin only (no path).
-   - `GEMINI_MCP_GOOGLE_CLIENT_ID` and `GEMINI_MCP_GOOGLE_CLIENT_SECRET`: credentials from that Google OAuth client.
-   - `GEMINI_MCP_ALLOWED_GOOGLE_EMAILS`: comma-separated allowlist of verified Google account email addresses.
-   - `GEMINI_MCP_JWT_SIGNING_KEY`: stable random secret from `openssl rand -hex 32`. Keep it unchanged across restarts so OAuth state and sessions remain valid.
-4. Keep `GEMINI_MCP_CONFIRM_TOKEN` separate. OAuth login does not authorize writes by itself.
-5. Start with `./start-all.sh` and connect `https://<your-assigned-ngrok-domain>/mcp` in Gemini. The FastMCP OAuth proxy supports Dynamic Client Registration; choose that authentication mode when prompted.
+2. Run the guided configuration helper from the repository root:
+   
+       source .venv/bin/activate
+       bash ./configure-gemini-oauth.sh
 
-The Google OAuth callback must exactly match the configured public origin and `/auth/callback` path. The ngrok tunnel provides HTTPS transport, not user authentication. Test MCP initialize, tool calls, and GET/SSE behavior through the public endpoint before relying on it.
+   Enter the stable public HTTPS origin (without a path or trailing slash), the Google Cloud Web OAuth Client ID and Client Secret, and the comma-separated allowlist of Google account email addresses. The helper backs up the existing `.env`, writes the OAuth settings, generates a persistent JWT signing key, and restricts `.env` permissions to mode 600.
+3. In Google Cloud Console, add the exact redirect URI printed by the helper:
+   
+       https://<your-assigned-ngrok-domain>/auth/callback
 
-Google currently lists Gemini custom apps as requiring a personal Google Account, age 18+, US availability, English, and History enabled. Check account eligibility in Gemini before spending time on OAuth setup.
+4. Keep `GEMINI_MCP_CONFIRM_TOKEN` separate. OAuth login does not authorize workspace writes by itself.
+5. Restart the MCP server and ngrok tunnel. Connect this MCP endpoint in Gemini:
+   
+       https://<your-assigned-ngrok-domain>/mcp
+
+The Google Cloud Client ID/Secret in `.env` are **upstream credentials used by this server to sign the user in to Google**. They are not a static bearer token and must never be pasted into chat. FastMCP's OAuthProxy registers Gemini as a downstream OAuth client through DCR; if Gemini's custom-app form permits the Client ID and Client Secret fields to remain empty, leave them empty so DCR can run. Do not paste the upstream Google credentials into those fields.
+
+### Verify before connecting Gemini
+
+With `google_oauth` active, the public server must expose successful OAuth discovery responses, including:
+
+- `https://<domain>/.well-known/oauth-authorization-server`
+- `https://<domain>/.well-known/oauth-protected-resource`
+
+Both must return HTTP 200 with valid JSON. The metadata must advertise the actual authorization and token endpoints and the DCR registration endpoint. The MCP endpoint remains `/mcp`; a 401 from an unauthenticated `HEAD /mcp` alone is not a successful OAuth verification. Test the browser authorization/consent redirect, callback, code exchange, refresh, MCP initialize, and `tools/list` before relying on the connection.
+
+If the discovery URLs still return 404, check the running process environment first: it is almost certainly still running in `static` mode or an old process is serving port 8001. Do not work around this by disabling authentication.
+
+Google's Connected Apps documentation describes OAuth 2.1/PKCE, discovery, DCR, and the Gemini redirect URI requirements:
+- https://developers.google.com/connected-apps/mcp/oauth
+- https://developers.google.com/connected-apps/mcp/dev-mode/usage
 
 Google guides:
 - https://developers.google.com/connected-apps/mcp/dev-mode/usage
