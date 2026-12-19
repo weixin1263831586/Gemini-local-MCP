@@ -111,4 +111,6 @@ For a repair, read the complete target file section and capture its current SHA-
 
 ## Execution and task boundaries
 
-The MCP gateway does not claim an atomic snapshot or a full agent runtime. It exposes bounded inspection, a structured review inventory, guarded file writes, and a fixed check catalog. The optional kkagent bridge delegates to a separately configured service; its approval, task persistence, cancellation and execution guarantees are owned by that service and must be verified independently. Keep it disabled unless that separate trust boundary has been reviewed.
+The MCP gateway does not claim an atomic snapshot or a full agent runtime. It exposes bounded inspection, a structured review inventory, guarded file writes, and a fixed check catalog. Each check returns an execution ID, timestamps, duration, command, exit code and bounded output; each write returns an operation ID and resulting content hash. These are per-operation evidence records, not a durable local event store.
+
+The optional kkagent bridge exposes task delegation, progress, result retrieval, continuation, cancellation and task listing through a separately configured service. Long-running task persistence and the remote approval/runtime guarantees belong to that service and must be verified independently. The local HTTP adapter does not assume the `write_plan` capability that kkagent documents for its tunnel mode. Keep the bridge disabled unless that separate trust boundary has been reviewed.
