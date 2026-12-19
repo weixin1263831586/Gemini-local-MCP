@@ -248,14 +248,17 @@ class WorkspaceSecurityTests(unittest.TestCase):
             root = Path(d).resolve()
             tracked = root / "tracked.txt"
             tracked.write_text("baseline\\n", encoding="utf-8")
+            deleted = root / "deleted.txt"
+            deleted.write_text("will be deleted\\n", encoding="utf-8")
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
             subprocess.run(["git", "config", "user.name", "Security Test"], cwd=root, check=True)
-            subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+            subprocess.run(["git", "add", "tracked.txt", "deleted.txt"], cwd=root, check=True)
             subprocess.run(["git", "commit", "-qm", "baseline"], cwd=root, check=True)
             tracked.write_text("staged\\n", encoding="utf-8")
             subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
             tracked.write_text("unstaged\\n", encoding="utf-8")
+            deleted.unlink()
             (root / "new-file.txt").write_text("new\\n", encoding="utf-8")
             with patch.object(server, "WORKSPACE", root):
                 result = server.workspace_review_manifest.fn()
@@ -263,6 +266,8 @@ class WorkspaceSecurityTests(unittest.TestCase):
             self.assertTrue(by_path["tracked.txt"]["staged"])
             self.assertTrue(by_path["tracked.txt"]["unstaged"])
             self.assertTrue(by_path["new-file.txt"]["untracked"])
+            self.assertTrue(by_path["deleted.txt"]["deleted"])
+            self.assertIsNone(by_path["deleted.txt"]["sha256"])
             self.assertEqual(by_path["new-file.txt"]["sha256"], __import__("hashlib").sha256(b"new\\n").hexdigest())
             self.assertTrue(result["read_only"])
             self.assertFalse(result["truncated"])
