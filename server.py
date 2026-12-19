@@ -62,6 +62,11 @@ if AUTH_MODE == "static":
         raise RuntimeError("HTTP auth and write-confirmation tokens must be different.")
 elif AUTH_MODE != "google_oauth":
     raise RuntimeError("GEMINI_MCP_AUTH_MODE must be 'static' or 'google_oauth'.")
+if EXEC_CONFIRM_TOKEN:
+    if len(EXEC_CONFIRM_TOKEN) < 32:
+        raise RuntimeError("GEMINI_MCP_EXEC_CONFIRM_TOKEN must contain at least 32 characters.")
+    if hmac.compare_digest(EXEC_CONFIRM_TOKEN, AUTH_TOKEN) or hmac.compare_digest(EXEC_CONFIRM_TOKEN, CONFIRM_TOKEN):
+        raise RuntimeError("Execution confirmation token must differ from HTTP and write-confirmation tokens.")
 if not WORKSPACE.is_dir(): raise RuntimeError(f"GEMINI_MCP_WORKSPACE is not a directory: {WORKSPACE}")
 if not 1 <= PORT <= 65535: raise RuntimeError("PORT must be between 1 and 65535.")
 
@@ -270,6 +275,8 @@ def workspace_info() -> dict[str, Any]:
     return {"workspace": str(WORKSPACE), "exists": WORKSPACE.is_dir(),
         "git_repository": (WORKSPACE / ".git").exists(), "write_enabled": bool(CONFIRM_TOKEN),
         "http_auth_enabled": True, "max_read_bytes": MAX_READ_BYTES, "max_write_bytes": MAX_WRITE_BYTES,
+        "execution_enabled": bool(EXEC_CONFIRM_TOKEN),
+        "execution_checks": ["pytest", "pytest_collect", "cargo_test", "npm_test"],
         "checks": sorted(CHECKS), "kkagent_enabled": KKAGENT_ENABLED}
 
 @mcp.tool()
@@ -644,8 +651,13 @@ def workspace_review_manifest(max_files: int = 500) -> dict[str, Any]:
     }
 
 @mcp.tool()
-def write_file(path: str, content: str, confirmation_token: str) -> dict[str, Any]:
-    """Atomically create/replace one UTF-8 file; requires separate local confirmation."""
+def write_file(
+    path: str,
+    content: str,
+    confirmation_token: str,
+    expected_sha256: str = "",
+) -> dict[str, Any]:
+    """Atomically create/replace one UTF-8 file with compare-and-swap protection."""
     _require_write_confirmation(confirmation_token)
     _require_accessible(path)
     if Path(path).name in ("", ".", ".."):
@@ -659,12 +671,37 @@ def write_file(path: str, content: str, confirmation_token: str) -> dict[str, An
     parent_fd, name = _open_parent_directory(path, create=True)
     temporary = f".gemini-mcp-{secrets.token_hex(12)}"
     try:
-        try:
-            existing = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if not stat.S_ISREG(existing.st_mode):
+        def current_digest() -> tuple[str | None, int]:
+            try:
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None, 0
+            if not stat.S_ISREG(current.st_mode):
                 raise ValueError("Target must be a regular file; symlinks are not accepted.")
-            mode = stat.S_IMODE(existing.st_mode)
-        except FileNotFoundError:
+            read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            read_fd = os.open(name, read_flags, dir_fd=parent_fd)
+            try:
+                metadata = os.fstat(read_fd)
+                if not stat.S_ISREG(metadata.st_mode):
+                    raise ValueError("Target must remain a regular file.")
+                digest = hashlib.sha256()
+                with os.fdopen(read_fd, "rb") as handle:
+                    read_fd = -1
+                    for chunk in iter(lambda: handle.read(65536), b""):
+                        digest.update(chunk)
+                return digest.hexdigest(), stat.S_IMODE(metadata.st_mode)
+            finally:
+                if read_fd >= 0:
+                    os.close(read_fd)
+
+        initial_digest, initial_mode = current_digest()
+        if initial_digest is not None:
+            if not expected_sha256 or not hmac.compare_digest(expected_sha256, initial_digest):
+                raise RuntimeError("Existing file changed or expected_sha256 is missing; read it again before writing.")
+            mode = initial_mode
+        else:
+            if expected_sha256 not in ("", "missing"):
+                raise RuntimeError("Target does not exist; expected_sha256 must be empty or 'missing'.")
             mode = 0o666
 
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -682,14 +719,10 @@ def write_file(path: str, content: str, confirmation_token: str) -> dict[str, An
                 pass
             raise
 
-        # Rename is relative to the already-open parent directory, so a swapped
-        # symlink in an ancestor cannot redirect the write outside the workspace.
-        try:
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if not stat.S_ISREG(current.st_mode):
-                raise ValueError("Target must remain a regular file.")
-        except FileNotFoundError:
-            pass
+        # Compare-and-swap immediately before rename to prevent lost updates.
+        latest_digest, _ = current_digest()
+        if latest_digest != initial_digest:
+            raise RuntimeError("Target changed while the write was being prepared; refusing to overwrite it.")
         os.replace(temporary, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         os.fsync(parent_fd)
     finally:
