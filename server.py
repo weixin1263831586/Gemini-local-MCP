@@ -771,13 +771,18 @@ def run_check(
     if check_name not in CHECKS: raise ValueError(f"Unknown check. Allowed: {', '.join(sorted(CHECKS))}")
     if check_name in {"pytest", "pytest_collect", "cargo_test", "npm_test"}:
         _require_execution_confirmation(execution_confirmation_token)
+    execution_id = uuid.uuid4().hex
+    started_at = time.time()
     args = extra_args or []
     if not isinstance(args, list): raise ValueError("extra_args must be a list.")
     if check_name in {"pytest", "pytest_collect"}: args = _validate_pytest_selectors(args)
     elif args: raise ValueError("Extra arguments are supported only as pytest selectors.")
     if check_name == "git_status":
         output = git_status()
+        finished_at = time.time()
         return {
+            "execution_id": execution_id, "started_at_unix": started_at,
+            "finished_at_unix": finished_at, "duration_ms": round((finished_at - started_at) * 1000),
             "check": check_name, "command": "git status --porcelain=v1 -z (path-redacted summary)",
             "exit_code": 0, "passed": True, "stdout": output, "stderr": "",
         }
@@ -787,8 +792,13 @@ def run_check(
     try: proc = subprocess.run(cmd, cwd=WORKSPACE, capture_output=True, text=True, timeout=1800, check=False)
     except subprocess.TimeoutExpired as exc: raise TimeoutError(f"{check_name} exceeded 30 minutes.") from exc
     except FileNotFoundError as exc: raise RuntimeError(f"Required executable is missing: {cmd[0]}") from exc
-    return {"check": check_name, "command": shlex.join(cmd), "exit_code": proc.returncode,
-        "passed": proc.returncode == 0, "stdout": proc.stdout[-60000:], "stderr": proc.stderr[-30000:]}
+    finished_at = time.time()
+    return {
+        "execution_id": execution_id, "started_at_unix": started_at,
+        "finished_at_unix": finished_at, "duration_ms": round((finished_at - started_at) * 1000),
+        "check": check_name, "command": shlex.join(cmd), "exit_code": proc.returncode,
+        "passed": proc.returncode == 0, "stdout": proc.stdout[-60000:], "stderr": proc.stderr[-30000:],
+    }
 
 if KKAGENT_ENABLED:
     if not os.environ.get("KKAGENT_MCP_URL", "").strip() or not os.environ.get("KKAGENT_MCP_HTTP_TOKEN", "").strip():
