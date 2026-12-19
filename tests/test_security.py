@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import server
+import diagnose
 
 class WorkspaceSecurityTests(unittest.TestCase):
     def test_path_inside_workspace(self):
@@ -174,6 +175,21 @@ class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, "AUTH_MODE", "google_oauth"), patch.dict("os.environ", env):
             with self.assertRaises(RuntimeError):
                 server._build_auth_provider()
+
+
+class DeploymentDiagnosticTests(unittest.TestCase):
+    def test_env_parser_reads_plain_and_quoted_values_without_logging_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / ".env").write_text(
+                'PORT=8001\\nGEMINI_MCP_AUTH_MODE="google_oauth"\\n# ignored\\n',
+                encoding="utf-8",
+            )
+            with patch.object(diagnose, "ROOT", root):
+                values = diagnose.read_env_file()
+        self.assertEqual(values["PORT"], "8001")
+        self.assertEqual(values["GEMINI_MCP_AUTH_MODE"], "google_oauth")
+        self.assertNotIn("GEMINI_MCP_AUTH_TOKEN", values)
 
 
 if __name__ == "__main__": unittest.main()
