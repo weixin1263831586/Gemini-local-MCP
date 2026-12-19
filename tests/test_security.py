@@ -142,6 +142,77 @@ class WorkspaceSecurityTests(unittest.TestCase):
             self.assertTrue(result["read_only"])
 
 
+    def test_workspace_audit_reports_exact_diff_truncation_and_metadata(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            target = root / "large.txt"
+            target.write_text("base\\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Security Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "large.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "baseline"], cwd=root, check=True)
+            target.write_text("x" * 15000, encoding="utf-8")
+            with patch.object(server, "WORKSPACE", root):
+                result = server.workspace_audit.fn(
+                    include_diffs=True, include_untracked=False,
+                    reference_queries=[], max_diff_chars=10000,
+                )
+            self.assertEqual(result["schema_version"], 2)
+            self.assertTrue(result["diffs_truncated"])
+            self.assertTrue(result["diff_metadata"]["unstaged"]["truncated"])
+            self.assertGreater(result["diff_metadata"]["unstaged"]["chars_total"], 10000)
+            self.assertEqual(len(result["unstaged_diff"]), 10000)
+            self.assertEqual(len(result["audit_id"]), 32)
+            self.assertTrue(result["snapshot_consistent"])
+
+    def test_workspace_audit_detects_changes_during_reference_search(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            target = root / "tracked.txt"
+            target.write_text("baseline\\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Security Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "baseline"], cwd=root, check=True)
+            def mutate_during_search(**kwargs):
+                target.write_text("changed while auditing\\n", encoding="utf-8")
+                return {"matches": [], "count": 0, "truncated": False}
+            with patch.object(server, "WORKSPACE", root), patch.object(
+                server, "search_text", side_effect=mutate_during_search
+            ):
+                result = server.workspace_audit.fn(
+                    include_diffs=True, include_untracked=True,
+                    reference_queries=["needle"], max_diff_chars=10000,
+                )
+            self.assertFalse(result["snapshot_consistent"])
+            self.assertNotEqual(
+                result["snapshot_fingerprint_before"],
+                result["snapshot_fingerprint_after"],
+            )
+            self.assertTrue(result["warnings"])
+
+    def test_workspace_audit_counts_sensitive_untracked_paths_without_disclosing_them(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "safe-new.txt").write_text("safe", encoding="utf-8")
+            (root / "api_token.txt").write_text("do-not-return", encoding="utf-8")
+            with patch.object(server, "WORKSPACE", root):
+                result = server.workspace_audit.fn(
+                    include_diffs=False, include_untracked=True,
+                    reference_queries=[], max_diff_chars=10000,
+                )
+            self.assertEqual(result["untracked_files"], ["safe-new.txt"])
+            self.assertEqual(result["untracked_sensitive_skipped"], 1)
+            self.assertNotIn("api_token.txt", str(result))
+            self.assertTrue(result["snapshot_consistent"])
+
+
 class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_google_verifier_accepts_only_verified_allowlisted_email(self):
         from types import SimpleNamespace
