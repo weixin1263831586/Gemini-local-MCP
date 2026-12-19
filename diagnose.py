@@ -23,7 +23,7 @@ def read_env_file() -> dict[str, str]:
     if not path.is_file():
         return values
     for line in path.read_text(encoding="utf-8").splitlines():
-        match = re.match(r"^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(.*?)\\s*$", line)
+        match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
         if not match or match.group(1).startswith("#"):
             continue
         value = match.group(2).strip()
