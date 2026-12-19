@@ -140,6 +140,8 @@ class WorkspaceSecurityTests(unittest.TestCase):
             self.assertIn("unstaged change", result["unstaged_diff"])
             self.assertIn("new-asset.md", result["untracked_files"])
             self.assertTrue(result["read_only"])
+            self.assertTrue(result["branch_before"])
+            self.assertEqual(result["branch_before"], result["branch_after"])
 
 
     def test_workspace_audit_reports_exact_diff_truncation_and_metadata(self):
