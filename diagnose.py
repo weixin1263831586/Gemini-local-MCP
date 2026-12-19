@@ -106,7 +106,8 @@ def main() -> int:
             results.append(report("ngrok public origin", False, "not found; start ngrok or set GEMINI_MCP_PUBLIC_BASE_URL"))
 
     elif not args.local_only and mode == "static":\n        print("[INFO] Public OAuth checks skipped: static mode is not for Gemini Web custom MCP.")\n\n    failed = sum(not item for item in results)
-    print(f"\\nSummary: {len(results) - failed}/{len(results)} checks passed.")
+    print(f"
+Summary: {len(results) - failed}/{len(results)} checks passed.")
     return 1 if failed else 0
 
 
