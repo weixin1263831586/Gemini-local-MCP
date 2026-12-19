@@ -208,7 +208,7 @@ class DeploymentDiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / ".env").write_text(
-                'PORT=8001\\nGEMINI_MCP_AUTH_MODE="google_oauth"\\n# ignored\\n',
+                'PORT=8001\nGEMINI_MCP_AUTH_MODE="google_oauth"\n# ignored\n',
                 encoding="utf-8",
             )
             with patch.object(diagnose, "ROOT", root):
