@@ -542,6 +542,100 @@ def workspace_audit(
         result["diffs_truncated"] = staged["truncated"] or unstaged["truncated"]
     return result
 
+
+@mcp.tool()
+def workspace_review_manifest(max_files: int = 500) -> dict[str, Any]:
+    """Inventory every visible staged, unstaged and untracked file for a review.
+
+    Returns metadata and content hashes, not file contents. Use read_file for
+    bounded source inspection. Sensitive paths are counted but never disclosed.
+    """
+    if not isinstance(max_files, int) or isinstance(max_files, bool):
+        raise ValueError("max_files must be an integer.")
+    max_files = max(1, min(max_files, 1000))
+
+    def names(args: list[str]) -> list[str]:
+        proc = subprocess.run(
+            ["git", *args], cwd=WORKSPACE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=30, check=False,
+        )
+        if proc.returncode:
+            raise RuntimeError((proc.stderr or proc.stdout).decode("utf-8", "replace")[:4000])
+        if len(proc.stdout) > 8 * 1024 * 1024:
+            raise RuntimeError("Review manifest input exceeded the 8 MiB safety limit.")
+        return [
+            item.decode("utf-8", "surrogateescape")
+            for item in proc.stdout.split(b"\\0") if item
+        ]
+
+    specs = _git_sensitive_pathspecs()
+    staged = set(names(["diff", "--cached", "--name-only", "-z", "--no-renames", "--", *specs]))
+    unstaged = set(names(["diff", "--name-only", "-z", "--no-renames", "--", *specs]))
+    untracked = set(names(["ls-files", "--others", "--exclude-standard", "-z"]))
+    all_paths = sorted(staged | unstaged | untracked)
+    entries = []
+    sensitive_skipped = 0
+    unavailable_skipped = 0
+    oversized = 0
+    for raw in all_paths:
+        relative = Path(raw)
+        try:
+            if relative.is_absolute() or _is_sensitive(relative):
+                sensitive_skipped += 1
+                continue
+            target = _require_accessible(raw)
+            parent_fd, name = _open_parent_directory(raw)
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(name, flags, dir_fd=parent_fd)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        unavailable_skipped += 1
+                        continue
+                    digest = None
+                    if info.st_size <= 2 * 1024 * 1024:
+                        hasher = hashlib.sha256()
+                        with os.fdopen(fd, "rb") as handle:
+                            fd = -1
+                            for chunk in iter(lambda: handle.read(65536), b""):
+                                hasher.update(chunk)
+                        digest = hasher.hexdigest()
+                    else:
+                        oversized += 1
+                    entries.append({
+                        "path": relative.as_posix(),
+                        "staged": raw in staged,
+                        "unstaged": raw in unstaged,
+                        "untracked": raw in untracked,
+                        "size_bytes": info.st_size,
+                        "mtime_ns": info.st_mtime_ns,
+                        "sha256": digest,
+                        "hash_omitted": info.st_size > 2 * 1024 * 1024,
+                    })
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            finally:
+                os.close(parent_fd)
+        except (OSError, ValueError, PermissionError):
+            unavailable_skipped += 1
+
+    visible_total = len(entries)
+    returned = entries[:max_files]
+    return {
+        "schema_version": 1,
+        "files": returned,
+        "visible_changed_file_count": visible_total,
+        "returned_file_count": len(returned),
+        "truncated": visible_total > max_files,
+        "sensitive_paths_skipped": sensitive_skipped,
+        "unavailable_paths_skipped": unavailable_skipped,
+        "hash_omitted_oversized_files": oversized,
+        "read_only": True,
+        "coverage": "visible_git_changed_files; sensitive and inaccessible paths are excluded",
+    }
+
 @mcp.tool()
 def write_file(path: str, content: str, confirmation_token: str) -> dict[str, Any]:
     """Atomically create/replace one UTF-8 file; requires separate local confirmation."""
