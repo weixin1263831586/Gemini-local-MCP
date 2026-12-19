@@ -599,8 +599,10 @@ def workspace_review_manifest(max_files: int = 500) -> dict[str, Any]:
     specs = _git_sensitive_pathspecs()
     staged = set(names(["diff", "--cached", "--name-only", "-z", "--no-renames", "--", *specs]))
     unstaged = set(names(["diff", "--name-only", "-z", "--no-renames", "--", *specs]))
+    deleted = set(names(["diff", "--cached", "--name-only", "--diff-filter=D", "-z", "--no-renames", "--", *specs]))
+    deleted.update(names(["diff", "--name-only", "--diff-filter=D", "-z", "--no-renames", "--", *specs]))
     untracked = set(names(["ls-files", "--others", "--exclude-standard", "-z"]))
-    all_paths = sorted(staged | unstaged | untracked)
+    all_paths = sorted(staged | unstaged | untracked | deleted)
     entries = []
     sensitive_skipped = 0
     unavailable_skipped = 0
@@ -611,7 +613,18 @@ def workspace_review_manifest(max_files: int = 500) -> dict[str, Any]:
             if relative.is_absolute() or _is_sensitive(relative):
                 sensitive_skipped += 1
                 continue
-            target = _require_accessible(raw)
+            try:
+                target = _require_accessible(raw)
+            except FileNotFoundError:
+                if raw in deleted:
+                    entries.append({
+                        "path": relative.as_posix(), "staged": raw in staged,
+                        "unstaged": raw in unstaged, "untracked": raw in untracked,
+                        "deleted": True, "size_bytes": None, "mtime_ns": None,
+                        "sha256": None, "hash_omitted": False,
+                    })
+                    continue
+                raise
             parent_fd, name = _open_parent_directory(raw)
             try:
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -636,6 +649,7 @@ def workspace_review_manifest(max_files: int = 500) -> dict[str, Any]:
                         "staged": raw in staged,
                         "unstaged": raw in unstaged,
                         "untracked": raw in untracked,
+                        "deleted": raw in deleted,
                         "size_bytes": info.st_size,
                         "mtime_ns": info.st_mtime_ns,
                         "sha256": digest,
