@@ -63,7 +63,7 @@ Gemini Web custom MCP connections should use `google_oauth`. Static mode is not 
 
 Read-only tools include `workspace_info`, `list_files`, `read_file`, `search_text`, `git_status`, `git_diff`, `workspace_audit`, and `workspace_review_manifest`. The audit returns a best-effort before/after fingerprint, exact diff truncation metadata, untracked-path coverage and warnings; it is not an atomic filesystem snapshot. The review manifest inventories staged, unstaged and untracked files with bounded metadata and SHA-256 values, but does not replace reading and reviewing the source itself.
 
-Controlled execution uses `run_check`. Project-code execution checks require the separate execution token; static inspection checks do not. `write_file` is separately gated and uses optimistic SHA-256 precondition for existing files: first read the target, calculate its SHA-256, then pass it as `expected_sha256`. For a new file, omit the expected hash or pass `missing`. A stale hash is rejected.
+Controlled execution uses `run_check`. Project-code execution checks require the separate execution token; static inspection checks do not. `write_file` is separately gated and uses optimistic SHA-256 precondition for existing files: first read the target, calculate its SHA-256, then pass it as `expected_sha256`. For a new file, omit the expected hash or pass `missing`. A stale hash detected by the pre-write and immediate pre-replace checks is rejected. This optimistic check narrows the race window but is not an atomic lock against external writers.
 
 ## Validation
 
