@@ -213,6 +213,35 @@ class WorkspaceSecurityTests(unittest.TestCase):
             self.assertTrue(result["snapshot_consistent"])
 
 
+    def test_write_file_compare_and_swap_rejects_stale_content(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            target = root / "existing.txt"
+            target.write_text("original", encoding="utf-8")
+            digest = hashlib.sha256(b"original").hexdigest()
+            with patch.object(server, "WORKSPACE", root), patch.object(server, "CONFIRM_TOKEN", "write-secret"):
+                with self.assertRaises(RuntimeError):
+                    server.write_file.fn("existing.txt", "stale overwrite", "write-secret")
+                result = server.write_file.fn(
+                    "existing.txt", "updated", "write-secret", expected_sha256=digest
+                )
+                self.assertTrue(result["written"])
+                with self.assertRaises(RuntimeError):
+                    server.write_file.fn(
+                        "existing.txt", "lost update", "write-secret", expected_sha256=digest
+                    )
+            self.assertEqual(target.read_text(encoding="utf-8"), "updated")
+
+    def test_execution_confirmation_is_separate_from_write_confirmation(self):
+        with patch.object(server, "EXEC_CONFIRM_TOKEN", "execution-secret-0123456789abcdef"):
+            with self.assertRaises(PermissionError):
+                server._require_execution_confirmation("")
+            with self.assertRaises(PermissionError):
+                server._require_execution_confirmation("write-secret")
+            server._require_execution_confirmation("execution-secret-0123456789abcdef")
+
+
 class GoogleOAuthSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_google_verifier_accepts_only_verified_allowlisted_email(self):
         from types import SimpleNamespace
