@@ -83,3 +83,18 @@ The diagnostic reports HTTP status codes and endpoint reachability only; it neve
 
 - [Deployment Guide](docs/DEPLOYMENT.md) — new host setup, Google Cloud OAuth, ngrok, Gemini connection, update and redeployment.
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — DCR, OAuth discovery, consent, callback, token exchange, 401 and ngrok errors.
+
+
+## One-call read-only workspace audit
+
+Gemini clients may ask for separate approvals when a task requires several MCP tools. For common repository reviews, use the composite `workspace_audit` tool: it performs a bounded, read-only status check, returns staged and unstaged diffs separately, lists untracked paths without reading their contents, and can optionally search for source references. This reduces the approval flow to one tool permission while keeping each operation explicit.
+
+Example request:
+
+```text
+Call workspace_audit with include_diffs=true, include_untracked=true,
+reference_queries=["system-events.js"], and max_diff_chars=60000.
+Only inspect information. Do not modify, stage, commit, or delete anything.
+```
+
+The tool does not grant permissions or bypass the Gemini client's approval controls. The user still decides whether to allow it once or always. It does not invoke write tools or arbitrary shell commands.
